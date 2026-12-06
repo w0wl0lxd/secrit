@@ -301,15 +301,15 @@ impl Runner {
         if !out.status.success() {
             let mut all_secrets: Vec<&[u8]> = Vec::with_capacity(secrets.len() + 2);
             all_secrets.extend_from_slice(secrets);
-            let json_stdout = if !out.stdout.is_empty() {
+            let json_stdout = if out.stdout.is_empty() {
+                None
+            } else {
                 all_secrets.push(&out.stdout);
                 std::str::from_utf8(&out.stdout).ok().and_then(|s| {
                     let cap = s.len().saturating_mul(6).saturating_add(2);
                     let mut buf = Zeroizing::new(Vec::with_capacity(cap));
                     serde_json::to_writer(&mut *buf, s).ok().map(|()| buf)
                 })
-            } else {
-                None
             };
             if let Some(json) = &json_stdout
                 && json.len() >= 2

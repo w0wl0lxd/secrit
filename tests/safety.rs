@@ -4,13 +4,14 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{TestEnv, bin, code, stderr};
+use common::{TestEnv, bin, code, sh_quote, stderr};
 
 fn chmod(p: &Path, mode: u32) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -77,9 +78,11 @@ fn ssh_key_in_home_is_not_used() {
 fn decoy_ssh_key_does_not_prompt() {
     let env = TestEnv::new();
     assert!(env.home.join(".ssh").join("id_ed25519").is_file());
-    let inner = format!("printf v | '{}' store n", common::BIN);
     let started = Instant::now();
-    let out = env.under_script(&inner);
+    let out = env.under_script_env(
+        "set -- \"$S_BIN\"; unset S_BIN; printf v | \"$1\" store n",
+        &[("S_BIN", OsStr::new(common::BIN))],
+    );
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
     assert!(started.elapsed() < Duration::from_secs(20));
     env.assert_value("n", "v");
@@ -93,15 +96,17 @@ fn sops_reading_the_terminal_fails_fast() {
     let fake = env.fake_sops(
         "sops-prompt",
         &format!(
-            "printf 'Enter passphrase: ' >/dev/tty\nread x </dev/tty\nexec '{}' \"$@\"",
-            env.sops.display()
+            "printf 'Enter passphrase: ' >/dev/tty\nread x </dev/tty\nexec {} \"$@\"",
+            sh_quote(&env.sops)
         ),
     );
     env.write_config_with(&fake, "");
     let before = env.store_bytes();
-    let inner = format!("printf v | '{}' store n", common::BIN);
     let started = Instant::now();
-    let out = env.under_script(&inner);
+    let out = env.under_script_env(
+        "set -- \"$S_BIN\"; unset S_BIN; printf v | \"$1\" store n",
+        &[("S_BIN", OsStr::new(common::BIN))],
+    );
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(code(&out), 1, "{text}");
     assert!(text.contains("stopped to ask for input"), "{text}");
@@ -119,9 +124,9 @@ fn a_signal_ends_a_running_sops() {
     let fake = env.fake_sops(
         "sops-hang",
         &format!(
-            "echo $$ > '{}'\nexec '{}' 30",
-            pid_file.display(),
-            bin("sleep").display()
+            "echo $$ > {}\nexec {} 30",
+            sh_quote(&pid_file),
+            sh_quote(&bin("sleep"))
         ),
     );
     env.write_config_with(&fake, "");
@@ -151,10 +156,7 @@ fn a_signal_ends_a_running_sops() {
 #[test]
 fn a_hung_sops_times_out() {
     let env = TestEnv::new();
-    let fake = env.fake_sops(
-        "sops-hang",
-        &format!("exec '{}' 30", bin("sleep").display()),
-    );
+    let fake = env.fake_sops("sops-hang", &format!("exec {} 30", sh_quote(&bin("sleep"))));
     env.write_config_with(&fake, "");
     let mut cmd = env.cmd();
     cmd.env("SECRIT_TEST_CHILD_TIMEOUT_MS", "500");
@@ -179,8 +181,8 @@ fn a_failed_sops_names_the_step_name_and_file() {
     let fake = env.fake_sops(
         "sops-fail-set",
         &format!(
-            "if [ \"$3\" = set ]; then echo 'sops: it broke' >&2; exit 1; fi\nexec '{}' \"$@\"",
-            env.sops.display()
+            "if [ \"$3\" = set ]; then echo 'sops: it broke' >&2; exit 1; fi\nexec {} \"$@\"",
+            sh_quote(&env.sops)
         ),
     );
     env.write_config_with(&fake, "");
@@ -451,15 +453,15 @@ fn lock_timeout_exits_4_and_a_signal_stops_the_wait() {
 #[test]
 fn a_file_that_keeps_changing_exits_4() {
     let env = TestEnv::new();
-    let real = env.sops.display().to_string();
+    let real = sh_quote(&env.sops);
     let count = env.root.path().join("set-count");
     let fake = env.fake_sops(
         "sops-meddle",
         &format!(
-            "if [ \"$3\" = set ]; then echo x >> '{count}'; printf '\"%s\"' $$ | '{real}' --config '{cfg}' set --value-stdin '{store}' '[\"raw\"]'; fi\nexec '{real}' \"$@\"",
-            count = count.display(),
-            cfg = env.sops_config.display(),
-            store = env.store_file.display(),
+            "if [ \"$3\" = set ]; then echo x >> {count}; printf '\"%s\"' $$ | {real} --config {cfg} set --value-stdin {store} '[\"raw\"]'; fi\nexec {real} \"$@\"",
+            count = sh_quote(&count),
+            cfg = sh_quote(&env.sops_config),
+            store = sh_quote(&env.store_file),
         ),
     );
     env.write_config_with(&fake, "");

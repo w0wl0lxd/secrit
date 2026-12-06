@@ -34,7 +34,7 @@ use super::{
     WireSource, WriteReport,
 };
 use crate::config::{BackendKind, Env, PassStore, PassValue, Pinentry};
-use crate::lock::{self, LockError};
+use crate::lock::{self, RuntimeDir};
 use crate::name::Name;
 use crate::report::Report;
 use crate::secret::SecretValue;
@@ -60,7 +60,7 @@ pub struct PassBackend {
     gpg: Gpg,
     value: PassValue,
     pinentry: Pinentry,
-    runtime_dir: Option<PathBuf>,
+    runtime_dir: RuntimeDir,
     backup_root: Option<PathBuf>,
     lock_timeout: Duration,
     /// The recipients that `check_put` resolved, for the `put` that follows.
@@ -384,7 +384,7 @@ impl PassBackend {
         let store = self.file_store(name)?;
         let file = store.file().to_path_buf();
         let base = file.file_name().unwrap_or_default().to_os_string();
-        let runtime = self.runtime_dir.as_deref().ok_or(LockError::NoRuntimeDir)?;
+        let runtime = self.runtime_dir.as_path()?;
         store.check_dir()?;
         let dir = open_dir(store.dir())?;
         let st = fstat(&dir).map_err(|e| io_err("stat the store directory", store.dir(), e))?;
@@ -395,7 +395,7 @@ impl PassBackend {
             source: e,
         })?;
         let _critical = signals::Critical::enter();
-        let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
+        let _lock = lock::acquire_in(&self.runtime_dir, &lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
         store.check_dir()?;
         let snap = store.read(true).map_err(|e| match e {

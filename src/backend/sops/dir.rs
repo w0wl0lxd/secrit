@@ -63,7 +63,7 @@ use crate::cmd::doctor::git_add_hint;
 use crate::config::{BackendKind, Env, SopsStore};
 use crate::display::escape;
 use crate::git::Repo;
-use crate::lock::{self, LockError};
+use crate::lock::{self, RuntimeDir};
 use crate::name::{DEFAULT_UNENCRYPTED_SUFFIX, Name, NameError, RESERVED};
 use crate::paths;
 use crate::report::{Report, Status};
@@ -78,7 +78,7 @@ pub struct SopsDirBackend {
     format: SopsFormat,
     runner: Runner,
     age_key_file: Option<PathBuf>,
-    runtime_dir: Option<PathBuf>,
+    runtime_dir: RuntimeDir,
     backup_root: Option<PathBuf>,
     lock_timeout: Duration,
     /// Recipients discovered during `check_put` for a create in a binary
@@ -795,7 +795,7 @@ impl SopsDirBackend {
         let store = self.file_store(name)?;
         let file = store.file().to_path_buf();
         let base = file.file_name().unwrap_or_default().to_os_string();
-        let runtime = self.runtime_dir.as_deref().ok_or(LockError::NoRuntimeDir)?;
+        let runtime = self.runtime_dir.as_path()?;
         let dir_fd = self.open_store_dir()?;
         let dst = fstat(&dir_fd).map_err(|e| io_err("stat the store directory", &self.dir, e))?;
         let lock_path = lock::lock_path(runtime, dst.st_dev, dst.st_ino, &base);
@@ -805,7 +805,7 @@ impl SopsDirBackend {
             source: e,
         })?;
         let _critical = signals::Critical::enter();
-        let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
+        let _lock = lock::acquire_in(&self.runtime_dir, &lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
 
         // Re-check directory under the lock.
@@ -893,7 +893,7 @@ impl SopsDirBackend {
         let store = self.file_store(name)?;
         let file = store.file().to_path_buf();
         let base = file.file_name().unwrap_or_default().to_os_string();
-        let runtime = self.runtime_dir.as_deref().ok_or(LockError::NoRuntimeDir)?;
+        let runtime = self.runtime_dir.as_path()?;
         let dir_fd = self.open_store_dir()?;
         let st = fstat(&dir_fd).map_err(|e| io_err("stat the store directory", &self.dir, e))?;
         let lock_path = lock::lock_path(runtime, st.st_dev, st.st_ino, &base);
@@ -903,7 +903,7 @@ impl SopsDirBackend {
             source: e,
         })?;
         let _critical = signals::Critical::enter();
-        let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
+        let _lock = lock::acquire_in(&self.runtime_dir, &lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
 
         for _ in 0..=MAX_RETRIES {

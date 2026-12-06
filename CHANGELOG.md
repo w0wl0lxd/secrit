@@ -27,6 +27,23 @@ All notable changes to this project are recorded here. The format follows
   - `secrit init --format binary|yaml-dir --sops-dir PATH` creates the store directory and
     prints the `[^/]+\.bin$` rule for binary stores; `secrit wire` emits per-name stanzas
     with `format = "binary"` or `format = "yaml"`.
+- Install without Nix, `PATH` tool trust, shim refusal, Linux `/run/user/<uid>` lock
+  fallback, and CI release builds (v0.2 plan S16):
+  - `sops`, `age-keygen` and `gpg` resolved from `PATH` pass the same ownership and mode
+    trust check as configured tools (T52; exit 3 on an untrusted file or directory,
+    including symlinks in a group-writable directory).
+  - Version-manager shims (`/mise/shims/`, `/.asdf/shims/`, `/aquaproj-aqua/bin/`) are
+    refused with exit 3 and a hint pointing `tools.<name>` at the real binary.
+  - Tool-not-found hints now list non-Nix install options (`brew install sops age`,
+    distribution packages, release binaries) alongside `nix profile add`.
+  - `secrit doctor` shows the source of each resolved tool (`baked`, `config`, or `PATH`).
+  - On Linux, when `XDG_RUNTIME_DIR` is unset, lock acquisition falls back to
+    `/run/user/<uid>` if it exists, is not a symlink, is owned by the current uid, and has
+    mode `0700`.
+  - Added `dist-workspace.toml` (`cargo-dist` 0.33, `dist = true`, musl x86_64/aarch64 and
+    aarch64-apple-darwin), `[profile.dist]`, and a build-only `dist-linux` CI job that
+    builds both static musl artifacts with `cargo-zigbuild` and smoke-tests the `x86_64`
+    binary inside Alpine Linux (nothing is published until Q29).
 - `secrit store NAME`: read a value from a no-echo prompt or stdin and write it to a sops
   file through a locked, validated copy-and-rename protocol. `--replace` keeps a 0600
   ciphertext backup. `--multiline` and `--raw` control newlines.

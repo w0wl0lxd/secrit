@@ -1647,12 +1647,9 @@ fn yaml_dir_round_trip_name_binding_fresh_stanzas_and_wire() {
         "umask 077; \"$B\" get other --stdout > \"$OUT\"",
         &[("B", OsStr::new(common::BIN)), ("OUT", dest.as_os_str())],
     );
-    assert_eq!(code(&out), 3, "T67: {}", stderr(&out));
-    assert!(
-        stderr(&out).contains("name-binding"),
-        "T67 message: {}",
-        stderr(&out)
-    );
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert_eq!(code(&out), 3, "T67: {combined}");
+    assert!(combined.contains("name-binding"), "T67 message: {combined}");
     assert!(
         !log.exists(),
         "T67: sops was invoked before name-binding check refused the file"

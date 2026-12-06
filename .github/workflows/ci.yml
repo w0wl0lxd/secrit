@@ -46,3 +46,60 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       - run: nix flake check -L
+  # Release builds via cargo-dist 0.33 (v0.2 plan 8.1, S16). Build-only:
+  # nothing is published until Q29. Both musl targets build on ubuntu-latest
+  # via cargo-zigbuild; the x86_64 binary is smoke-tested in a non-Nix Alpine
+  # container.
+  dist-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+      - name: Install cargo-dist and cargo-zigbuild
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          curl -fsSL -o "$tmp/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" \
+            https://github.com/axodotdev/cargo-dist/releases/download/v0.33.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz
+          echo "4b3f0a5f0ebbdb798f6db649d01b32ba1518376b6f7a0502b7d92b75cc2c8293  $tmp/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" \
+            | sha256sum -c -
+          tar -xJf "$tmp/cargo-dist-x86_64-unknown-linux-gnu.tar.xz" -C "$tmp"
+          install -Dm755 "$tmp/cargo-dist-x86_64-unknown-linux-gnu/dist" "$HOME/.cargo/bin/dist"
+
+          curl -fsSL -o "$tmp/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" \
+            https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz
+          echo "32581c8e13f27a807bb244aaaac870522f5b51263c766cf77b1a99771ce9fa5c  $tmp/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" \
+            | sha256sum -c -
+          tar -xJf "$tmp/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz" -C "$tmp"
+          install -Dm755 "$tmp/cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild" "$HOME/.cargo/bin/cargo-zigbuild"
+      - name: Build musl release artifacts
+        run: |
+          dist build --artifacts=local \
+            --target=x86_64-unknown-linux-musl \
+            --target=aarch64-unknown-linux-musl
+      - name: Smoke-test x86_64 musl binary in a non-Nix container
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xJf target/distrib/secrit-x86_64-unknown-linux-musl.tar.xz -C "$tmp"
+          docker run --rm --network=none \
+            -v "$tmp/secrit-x86_64-unknown-linux-musl/secrit:/usr/local/bin/secrit:ro" \
+            alpine:3.21 /usr/local/bin/secrit --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux-musl
+          path: |
+            target/distrib/*.tar.xz
+            target/distrib/*.sha256
+          retention-days: 7

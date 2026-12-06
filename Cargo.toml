@@ -46,6 +46,11 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# The profile that 'dist' builds with (cargo-dist 0.33, v0.2 plan 8.1).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"

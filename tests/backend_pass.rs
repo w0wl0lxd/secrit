@@ -678,3 +678,84 @@ fn init_checks_a_pass_store_and_prints_its_section() {
     assert_eq!(code(&out), 1, "{}", stderr(&out));
     assert!(stderr(&out).contains("pass init"), "{}", stderr(&out));
 }
+
+/// `init --backend pass` creating a new config file must pass through the
+/// write gate: under an agent with no controlling terminal it is refused
+/// (exit 3) and writes no config file.
+#[test]
+fn init_pass_new_config_is_gated_under_an_agent() {
+    let f = PassFixture::new();
+    std::fs::remove_file(&f.config_file).unwrap();
+    let dir = f.store_dir.to_str().unwrap();
+    let mut cmd = common::no_tty(&f.gate_cmd());
+    cmd.env("GNUPGHOME", &f.gnupg_home).env("CLAUDECODE", "1");
+    let out = run_cmd(cmd, ["init", "--backend", "pass", "--pass-dir", dir], None);
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert!(
+        !f.config_file.exists(),
+        "gated init must not create the config file"
+    );
+}
+
+/// Concurrent `store --replace` on a missing pass entry serializes under
+/// the store lock: the first creates the entry and the second replaces it,
+/// instead of failing with `RENAME_NOREPLACE` (`EEXIST`).
+#[cfg(feature = "test-hooks")]
+#[test]
+fn concurrent_pass_replace_serializes_under_the_lock() {
+    let f = PassFixture::new();
+    let hook = f.hook_dir();
+    let mut first = f.cmd();
+    first
+        .env("SECRIT_TEST_HOOK", "after-lock=pause")
+        .env("SECRIT_TEST_HOOK_DIR", &hook)
+        .args(["store", "raced", "--replace"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child1 = first.spawn().unwrap();
+    {
+        use std::io::Write;
+        child1.stdin.take().unwrap().write_all(b"first").unwrap();
+    }
+    assert_eq!(f.wait_for_hook(1), ["after-lock"]);
+
+    // While child1 holds the lock (before creating raced.gpg), start child2
+    // with `store raced --replace`. It must wait on the lock and then replace
+    // the newly created file cleanly.
+    let mut second = f.cmd();
+    second
+        .args(["store", "raced", "--replace"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child2 = second.spawn().unwrap();
+    {
+        use std::io::Write;
+        child2.stdin.take().unwrap().write_all(b"second").unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(hook.join("go"), "").unwrap();
+
+    let out1 = child1.wait_with_output().unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert_eq!(code(&out1), 0, "first: {}", stderr(&out1));
+    assert_eq!(code(&out2), 0, "second: {}", stderr(&out2));
+    assert_eq!(f.read_back("raced").as_deref(), Some(&b"second"[..]));
+    assert_eq!(f.backups().len(), 1);
+}
+
+/// A symlinked prefix directory is refused by `make_entry_dir` before any
+/// write can follow it.
+#[test]
+fn a_symlinked_prefix_directory_is_refused() {
+    let f = PassFixture::new();
+    let target = f.root.path().join("outside");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, f.store_dir.join("sym")).unwrap();
+    f.write_config("prefix = \"sym\"\n");
+    let out = f.store_value("n", b"v");
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(!target.join("n.gpg").exists());
+}

@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
 use super::format::SopsFormat;
 use super::keys::KeySources;
 use crate::backend::{BackendError, Location, Target, ToolStatus};
@@ -296,7 +299,12 @@ impl Runner {
         self.touch(step, &target)?;
         let out = self.run(cmd, Some(bytes), MAX_VALUE_BYTES, step, target.clone())?;
         if !out.status.success() {
-            return Err(self.failed(step, target, &out, secrets));
+            let mut all_secrets: Vec<&[u8]> = Vec::with_capacity(secrets.len() + 1);
+            all_secrets.extend_from_slice(secrets);
+            if !out.stdout.is_empty() {
+                all_secrets.push(&out.stdout);
+            }
+            return Err(self.failed(step, target, &out, &all_secrets));
         }
         let mut stdout = out.stdout;
         Ok(SecretValue::new(std::mem::take(&mut *stdout)))
@@ -426,14 +434,45 @@ const MIN_LINE_NEEDLE: usize = 4;
 /// The most child stderr lines an error shows.
 const MAX_STDERR_LINES: usize = 20;
 
+/// Go's `encoding/json` escapes `<`, `>`, and `&` as `\u003c`, `\u003e`,
+/// and `\u0026` by default; return that escaped form when `s` holds any of
+/// those bytes so redacted stderr also drops Go JSON-encoded secrets.
+fn go_html_escaped(s: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if !s.iter().any(|b| matches!(b, b'<' | b'>' | b'&')) {
+        return None;
+    }
+    let cap = s.len().saturating_mul(6);
+    let mut out = Zeroizing::new(Vec::with_capacity(cap));
+    for &b in s {
+        match b {
+            b'<' => out.extend_from_slice(br"\u003c"),
+            b'>' => out.extend_from_slice(br"\u003e"),
+            b'&' => out.extend_from_slice(br"\u0026"),
+            _ => out.push(b),
+        }
+    }
+    Some(out)
+}
+
 /// Child stderr for an error message. A line that holds a secret, its JSON
 /// form or one of its lines is dropped whole: an inline mark would show
 /// where a short value sits in otherwise fixed text (SEC-15). The rest is
 /// escaped and cut to [`MAX_STDERR_LINES`] lines; a note says how many more
 /// there were.
 pub fn redact(stderr: &[u8], secrets: &[&[u8]]) -> String {
-    let mut needles: Vec<&[u8]> = Vec::new();
+    let mut extra: Vec<Zeroizing<Vec<u8>>> = Vec::new();
     for s in secrets.iter().filter(|s| !s.is_empty()) {
+        if let Some(escaped) = go_html_escaped(s) {
+            extra.push(escaped);
+        }
+    }
+    let mut needles: Vec<&[u8]> = Vec::new();
+    for s in secrets
+        .iter()
+        .copied()
+        .chain(extra.iter().map(|v| &v[..]))
+        .filter(|s| !s.is_empty())
+    {
         needles.push(s);
         needles.extend(
             s.split(|b| *b == b'\n')
@@ -441,7 +480,7 @@ pub fn redact(stderr: &[u8], secrets: &[&[u8]]) -> String {
                 .filter(|l| l.len() >= MIN_LINE_NEEDLE && l.len() < s.len()),
         );
     }
-    let contains = |hay: &[u8], n: &[u8]| hay.windows(n.len()).any(|w| w == n);
+    let contains = |hay: &[u8], n: &[u8]| hay.windows(n.len()).any(|w| bool::from(w.ct_eq(n)));
     let mut hidden = 0usize;
     let mut cut = 0usize;
     let mut shown: Vec<String> = Vec::new();
@@ -525,6 +564,24 @@ mod tests {
             .flat_map(|i| format!("line {i}\n").into_bytes())
             .collect();
         assert!(!redact(&exact, &[]).contains("more line(s)"));
+    }
+
+    #[test]
+    fn redact_drops_go_html_escaped_secrets() {
+        let out = redact(
+            b"go json: \"a\\u003cb\\u003ec\\u0026d\"\nkeep this line\n",
+            &[b"a<b>c&d"],
+        );
+        assert!(!out.contains("go json"), "{out}");
+        assert!(!out.contains("\\u003c"), "{out}");
+        assert!(out.contains("keep this line"), "{out}");
+        assert!(out.contains("1 line(s) not shown"), "{out}");
+
+        // Multiline JSON-escaped secret with HTML characters.
+        let out = redact(b"line: x\\u003cy\\nz\\u0026w\nplain\n", &[br"x<y\nz&w"]);
+        assert!(!out.contains("\\u003c"), "{out}");
+        assert!(out.contains("plain"), "{out}");
+        assert!(out.contains("1 line(s) not shown"), "{out}");
     }
 
     #[test]

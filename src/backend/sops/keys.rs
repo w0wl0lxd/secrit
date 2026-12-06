@@ -590,8 +590,24 @@ pub enum Shebang {
 
 /// Read the start of the key command at `path` (doctor, T47a).
 pub fn shebang(path: &Path) -> std::io::Result<Shebang> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut buf = [0u8; 256];
-    let mut f = std::fs::File::open(path)?;
     let n = f.read(&mut buf)?;
     Ok(classify_shebang(&buf[..n]))
 }

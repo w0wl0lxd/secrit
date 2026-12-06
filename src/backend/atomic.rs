@@ -218,26 +218,44 @@ impl FileStore {
         let dir = self.open_dir()?;
         self.check_dir_fd(&dir)?;
         let bytes = make()?;
-        let tmp = TempCopy::create(&dir, &self.dir, &self.base, temp_ext, bytes.as_ref())?;
-        let (fd, _) = read_entry(&dir, &tmp.name, &tmp.path, true)?;
-        sync(&fd).map_err(|e| io_err("fsync the new store file", &tmp.path, e))?;
-        if signals::pending() {
-            return Err(BackendError::Interrupted);
-        }
-        rename_noreplace(&dir, &tmp.name, &dir, &self.base).map_err(|e| match e {
-            Errno::EXIST => BackendError::Unsafe {
-                path: self.file.clone(),
-                reason: "it appeared while secrit created it; nothing was replaced".into(),
-            },
-            e => io_err("rename the new store file into place", &self.file, e),
-        })?;
-        tmp.disarm();
-        sync(&dir).map_err(|e| io_err("fsync the store directory", &self.dir, e))
+        self.write_new_in_dir(&dir, temp_ext, bytes.as_ref())
     }
 
     /// Run `edit` under the lock (PLAN 8.1). A change of the file under the
     /// edit starts it over, at most [`MAX_RETRIES`] times.
     pub fn write<E: FileEdit>(&self, edit: &E) -> Result<WriteReport, BackendError> {
+        let (_critical, _lock, dir) = self.acquire_dir_lock()?;
+        self.retry_attempts(&dir, edit)
+    }
+
+    /// Run `edit` under the lock, or create a new file under the same lock
+    /// when it does not exist yet. `create_only` refuses an existing file
+    /// with `exists_err`; otherwise an existing file is replaced through
+    /// `edit`, and a missing file is created via `make` with
+    /// `RENAME_NOREPLACE` while holding the lock.
+    pub fn write_or_create<E: FileEdit, B: AsRef<[u8]>>(
+        &self,
+        create_only: bool,
+        edit: &E,
+        exists_err: impl FnOnce() -> BackendError,
+        make: impl FnOnce() -> Result<B, BackendError>,
+    ) -> Result<WriteReport, BackendError> {
+        let (_critical, _lock, dir) = self.acquire_dir_lock()?;
+        self.check_dir_fd(&dir)?;
+        if self.entry_present(&dir)? {
+            if create_only {
+                return Err(exists_err());
+            }
+            return self.retry_attempts(&dir, edit);
+        }
+        let bytes = make()?;
+        self.write_new_in_dir(&dir, edit.temp_ext(), bytes.as_ref())?;
+        Ok(WriteReport::default())
+    }
+
+    fn acquire_dir_lock(
+        &self,
+    ) -> Result<(signals::Critical, lock::StoreLock, OwnedFd), BackendError> {
         let runtime = self.runtime_dir.as_deref().ok_or(LockError::NoRuntimeDir)?;
         let dir = self.open_dir()?;
         let dst = self.check_dir_fd(&dir)?;
@@ -249,16 +267,55 @@ impl FileStore {
         })?;
         // Until the rename (or the cleanup) is done, a signal only sets the
         // flag that the lock wait, the tool wait and the protocol poll.
-        let _critical = signals::Critical::enter();
-        let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
+        let critical = signals::Critical::enter();
+        let lock = lock::acquire(&lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
+        Ok((critical, lock, dir))
+    }
+
+    fn retry_attempts<E: FileEdit>(
+        &self,
+        dir: &OwnedFd,
+        edit: &E,
+    ) -> Result<WriteReport, BackendError> {
         // The first try, then at most MAX_RETRIES more (PLAN 8.1, step 11).
         for _ in 0..=MAX_RETRIES {
-            if let Some(report) = self.attempt(&dir, edit)? {
+            if let Some(report) = self.attempt(dir, edit)? {
                 return Ok(report);
             }
         }
         Err(BackendError::Changed(self.file.clone()))
+    }
+
+    fn write_new_in_dir(
+        &self,
+        dir: &OwnedFd,
+        temp_ext: &str,
+        bytes: &[u8],
+    ) -> Result<(), BackendError> {
+        let tmp = TempCopy::create(dir, &self.dir, &self.base, temp_ext, bytes)?;
+        let (fd, _) = read_entry(dir, &tmp.name, &tmp.path, true)?;
+        sync(&fd).map_err(|e| io_err("fsync the new store file", &tmp.path, e))?;
+        if signals::pending() {
+            return Err(BackendError::Interrupted);
+        }
+        rename_noreplace(dir, &tmp.name, dir, &self.base).map_err(|e| match e {
+            Errno::EXIST => BackendError::Unsafe {
+                path: self.file.clone(),
+                reason: "it appeared while secrit created it; nothing was replaced".into(),
+            },
+            e => io_err("rename the new store file into place", &self.file, e),
+        })?;
+        tmp.disarm();
+        sync(dir).map_err(|e| io_err("fsync the store directory", &self.dir, e))
+    }
+
+    fn entry_present(&self, dir: &OwnedFd) -> Result<bool, BackendError> {
+        match rustix::fs::statat(dir, &self.base, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(io_err("stat", &self.file, e)),
+        }
     }
 
     /// One pass of the write protocol. `Ok(None)` means the original changed
@@ -341,8 +398,10 @@ impl FileStore {
                             source: e,
                         });
                     }
-                    sync(&backup.dir)
-                        .map_err(|e| io_err("fsync the backup directory", dir_path, e))?;
+                    if let Err(e) = sync(&backup.dir) {
+                        backup.discard();
+                        return Err(io_err("fsync the backup directory", dir_path, e));
+                    }
                     return Ok(backup);
                 }
                 Err(Errno::EXIST) => {}

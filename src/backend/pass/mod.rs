@@ -351,8 +351,22 @@ impl PassBackend {
     /// a store directory that exists.
     fn make_entry_dir(&self, name: &Name) -> Result<(), BackendError> {
         let dir = self.entry_dir(name);
-        if dir.is_dir() {
-            return Ok(());
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_dir() => return Ok(()),
+            Ok(_) => {
+                return Err(BackendError::Unsafe {
+                    path: dir,
+                    reason: "the store directory is a symlink or not a directory".into(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(BackendError::Io {
+                    step: "stat the store directory",
+                    path: dir,
+                    source: e,
+                });
+            }
         }
         let _critical = signals::Critical::enter();
         std::fs::DirBuilder::new()
@@ -510,26 +524,24 @@ impl Backend for PassBackend {
         let mut plaintext = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
         plaintext.extend_from_slice(bytes);
         plaintext.push(b'\n');
-        let exists = self.entry_exists(name)?;
-        if exists && mode == PutMode::CreateOnly {
-            return Err(BackendError::Exists {
+        self.make_entry_dir(name)?;
+        let store = self.file_store(name)?;
+        let edit = PassEdit {
+            backend: self,
+            name,
+            plaintext: &plaintext,
+            value: bytes,
+            recipients: &recipients,
+        };
+        store.write_or_create(
+            mode == PutMode::CreateOnly,
+            &edit,
+            || BackendError::Exists {
                 name: name.clone(),
                 location: self.location.clone(),
-            });
-        }
-        let store = self.file_store(name)?;
-        if exists {
-            return store.write(&PassEdit {
-                backend: self,
-                name,
-                plaintext: &plaintext,
-                value: bytes,
-                recipients: &recipients,
-            });
-        }
-        self.make_entry_dir(name)?;
-        store.create_new(EXT, || self.encrypt(name, &plaintext, bytes, &recipients))?;
-        Ok(WriteReport::default())
+            },
+            || self.encrypt(name, &plaintext, bytes, &recipients),
+        )
     }
 
     fn remove(&self, name: &Name) -> Result<WriteReport, BackendError> {

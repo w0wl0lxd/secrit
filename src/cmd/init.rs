@@ -434,6 +434,21 @@ fn pass_steps(
             .join(", ")
     ));
     interrupted()?;
+    // The only write step is a new config file, and the write gate comes
+    // before it (PLAN-v0.2 4.1, Q21). The password store gets no write.
+    if !args.dry_run && existing.is_none() {
+        super::write_gate(
+            |agent| {
+                format!(
+                    "an agent runs secrit ({agent}). init will create the config {}. To set up store '{}', type the store name: ",
+                    escape_path(config_file),
+                    escape(&name)
+                )
+            },
+            &name,
+        )?;
+        interrupted()?;
+    }
     let config = StoreConfig {
         name,
         wire_hint: false,

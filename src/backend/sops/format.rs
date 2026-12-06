@@ -64,10 +64,10 @@ const NOT_DOTENV: &str = "it is not a sops dotenv file";
 /// What a write says about a file that is not INI lines.
 const NOT_INI: &str = "it is not a sops INI file";
 
-/// The format of a sops store file: the `format` key of a sops store
-/// (v0.2 plan 5.8).
+/// The format of a sops store: the `format` key of a sops store
+/// (v0.2 plan 5.5, 5.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum SopsFormat {
     /// A sops YAML file
     Yaml,
@@ -77,6 +77,10 @@ pub enum SopsFormat {
     Dotenv,
     /// A sops INI file
     Ini,
+    /// A directory of per-name sops binary files (`<dir>/<NAME>.bin`)
+    Binary,
+    /// A directory of per-name sops YAML files (`<dir>/<NAME>.yaml`)
+    YamlDir,
 }
 
 /// A parsed sops file: the entries, and the sops metadata apart.
@@ -87,14 +91,21 @@ pub struct SopsDoc {
 }
 
 impl SopsFormat {
-    /// Every format: for the tests that must cover each one, and for the
-    /// temp copies that `doctor` lists.
+    /// Every single-file format: for tests over single-file formats and
+    /// for temp-copy extension matching.
     pub const ALL: [SopsFormat; 4] = [
         SopsFormat::Yaml,
         SopsFormat::Json,
         SopsFormat::Dotenv,
         SopsFormat::Ini,
     ];
+
+    /// Whether this format is a per-name directory store (`dir` in config,
+    /// one sops file per name).
+    #[must_use]
+    pub fn is_dir(self) -> bool {
+        matches!(self, SopsFormat::Binary | SopsFormat::YamlDir)
+    }
 
     /// The format of the store `file`: `explicit` (the `format` key), else
     /// the one that sops picks from the file name. A `.json` name means
@@ -111,38 +122,56 @@ impl SopsFormat {
             .unwrap_or(SopsFormat::Yaml)
     }
 
-    /// The value of the `format` key, and the `format` of a sops-nix
-    /// secret.
+    /// The value of the `format` key in the config, and the `format` of a
+    /// sops-nix secret (for `YamlDir`, each file is a plain sops YAML file,
+    /// so `wire` emits `format = "yaml"`).
     pub fn name(self) -> &'static str {
         match self {
             SopsFormat::Yaml => "yaml",
             SopsFormat::Json => "json",
             SopsFormat::Dotenv => "dotenv",
             SopsFormat::Ini => "ini",
+            SopsFormat::Binary => "binary",
+            SopsFormat::YamlDir => "yaml-dir",
+        }
+    }
+
+    /// The `format` attribute for a sops-nix stanza (v0.2 plan 5.7, 6.1.4,
+    /// 6.1.6). Each file in a `yaml-dir` store is a sops YAML file.
+    pub fn sops_nix_format(self) -> &'static str {
+        match self {
+            SopsFormat::YamlDir => "yaml",
+            other => other.name(),
         }
     }
 
     /// The sops `--input-type` and `--output-type` of the store file.
     pub fn input_type(self) -> &'static str {
-        self.name()
+        match self {
+            SopsFormat::YamlDir => "yaml",
+            other => other.name(),
+        }
     }
 
     /// The extension of a temp copy, so sops reads it in this format.
     pub fn temp_ext(self) -> &'static str {
         match self {
-            SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Ini => self.name(),
+            SopsFormat::Yaml | SopsFormat::YamlDir => "yaml",
+            SopsFormat::Json => "json",
+            SopsFormat::Ini => "ini",
             SopsFormat::Dotenv => "env",
+            SopsFormat::Binary => "bin",
         }
     }
 
     /// Whether a name with more than one segment addresses a nested key.
     /// A dotenv file is flat: sops refuses a nested `set` on it (S6 lab).
     /// An INI file takes `section/key` only; [`Self::check_name`] holds
-    /// that rule.
+    /// that rule. Directory stores (`binary`, `yaml-dir`) are flat.
     pub fn nested_names(self) -> bool {
         match self {
             SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Ini => true,
-            SopsFormat::Dotenv => false,
+            SopsFormat::Dotenv | SopsFormat::Binary | SopsFormat::YamlDir => false,
         }
     }
 
@@ -151,7 +180,7 @@ impl SopsFormat {
     /// `sops-install-secrets`, read in the S6 lab).
     pub fn one_name_out(self) -> bool {
         match self {
-            SopsFormat::Yaml | SopsFormat::Json => true,
+            SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Binary | SopsFormat::YamlDir => true,
             SopsFormat::Dotenv | SopsFormat::Ini => false,
         }
     }
@@ -160,7 +189,9 @@ impl SopsFormat {
     /// 5.4). A put runs it before any input.
     pub fn check_name(self, name: &Name) -> Result<(), NameError> {
         match self {
-            SopsFormat::Yaml | SopsFormat::Json => Ok(()),
+            SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Binary | SopsFormat::YamlDir => {
+                Ok(())
+            }
             SopsFormat::Dotenv => name.check_dotenv(),
             SopsFormat::Ini => name.check_ini(),
         }
@@ -170,44 +201,52 @@ impl SopsFormat {
     /// the `format` key changes the extension, so a stale temp copy can
     /// have the extension of another format.
     pub fn is_temp_ext(ext: &std::ffi::OsStr) -> bool {
-        Self::ALL.iter().any(|f| ext == f.temp_ext())
+        Self::ALL.iter().any(|f| ext == f.temp_ext()) || ext == SopsFormat::Binary.temp_ext()
     }
 
     /// What sops encrypts for a new store file with no entries: the JSON
     /// input of `sops encrypt`, whatever the output format.
     pub fn empty_doc(self) -> &'static [u8] {
         match self {
-            SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Dotenv | SopsFormat::Ini => b"{}\n",
+            SopsFormat::Binary => b"",
+            SopsFormat::Yaml
+            | SopsFormat::Json
+            | SopsFormat::Dotenv
+            | SopsFormat::Ini
+            | SopsFormat::YamlDir => b"{}\n",
         }
     }
 
     /// The format in messages.
     fn label(self) -> &'static str {
         match self {
-            SopsFormat::Yaml => "YAML",
+            SopsFormat::Yaml | SopsFormat::YamlDir => "YAML",
             SopsFormat::Json => "JSON",
             SopsFormat::Dotenv => "dotenv",
             SopsFormat::Ini => "INI",
+            SopsFormat::Binary => "binary",
         }
     }
 
     /// What the store file must be, for [`BackendError::Parse`].
     fn what(self) -> &'static str {
         match self {
-            SopsFormat::Yaml => "sops YAML file",
+            SopsFormat::Yaml | SopsFormat::YamlDir => "sops YAML file",
             SopsFormat::Json => "sops JSON file",
             SopsFormat::Dotenv => "sops dotenv file",
             SopsFormat::Ini => "sops INI file",
+            SopsFormat::Binary => "sops binary file",
         }
     }
 
     /// The file name endings that sops reads as this format.
     fn endings(self) -> &'static [&'static str] {
         match self {
-            SopsFormat::Yaml => &YAML_ENDINGS,
+            SopsFormat::Yaml | SopsFormat::YamlDir => &YAML_ENDINGS,
             SopsFormat::Json => &[JSON_ENDING],
             SopsFormat::Dotenv => &[DOTENV_ENDING],
             SopsFormat::Ini => &[INI_ENDING],
+            SopsFormat::Binary => &[".bin"],
         }
     }
 
@@ -215,7 +254,7 @@ impl SopsFormat {
     fn other_endings(self) -> Vec<&'static str> {
         Self::ALL
             .into_iter()
-            .filter(|f| *f != self)
+            .filter(|f| *f != self && !(*f == SopsFormat::Yaml && self == SopsFormat::YamlDir))
             .flat_map(|f| f.endings().iter().copied())
             .collect()
     }
@@ -223,9 +262,11 @@ impl SopsFormat {
     pub fn parse(self, bytes: &[u8], path: &Path) -> Result<SopsDoc, BackendError> {
         // The parser's own message can quote file content; it is not shown.
         let value: Value = match self {
-            SopsFormat::Yaml => serde_saphyr::from_slice(bytes)
+            SopsFormat::Yaml | SopsFormat::YamlDir => serde_saphyr::from_slice(bytes)
                 .map_err(|_| self.parse_error(path, "invalid YAML"))?,
-            SopsFormat::Json => strict_json(bytes).map_err(|what| self.parse_error(path, what))?,
+            SopsFormat::Json | SopsFormat::Binary => {
+                strict_json(bytes).map_err(|what| self.parse_error(path, what))?
+            }
             SopsFormat::Dotenv => {
                 let lines = dotenv_lines(bytes).map_err(|what| self.parse_error(path, what))?;
                 return self.dotenv_doc(lines, path);
@@ -310,7 +351,7 @@ impl SopsFormat {
     pub fn parse_to_write(self, bytes: &[u8], path: &Path) -> Result<SopsDoc, BackendError> {
         self.refuse_other_name(path)?;
         match self {
-            SopsFormat::Yaml => {
+            SopsFormat::Yaml | SopsFormat::YamlDir => {
                 let body = bytes
                     .strip_prefix(UTF8_BOM)
                     .unwrap_or(bytes)
@@ -321,7 +362,7 @@ impl SopsFormat {
                 }
                 self.parse(bytes, path)
             }
-            SopsFormat::Json => {
+            SopsFormat::Json | SopsFormat::Binary => {
                 let value = strict_json(bytes)
                     .map_err(|_| self.other_format(path, "it is not a sops JSON file"))?;
                 self.doc(value, path)
@@ -961,8 +1002,106 @@ fn first_difference(want: &Map<String, Value>, copy: &Map<String, Value>) -> Opt
 }
 
 /// Whether `v` is the ciphertext of a string that sops wrote.
-fn is_encrypted_string(v: &Value) -> bool {
+pub(super) fn is_encrypted_string(v: &Value) -> bool {
     matches!(v, Value::String(s) if s.starts_with("ENC[AES256_GCM,") && s.ends_with(",type:str]"))
+}
+
+/// The recipient set of a sops metadata block, stripped of per-write
+/// wrapped key material (`enc`), timestamps and MAC, so two files can be
+/// compared for recipient equality (T53, v0.2 plan 6.1.4, 6.1.6).
+pub(super) fn recipient_fingerprint(meta: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for &k in KEY_TYPES {
+        if let Some(v) = meta.get(k)
+            && !v.is_null()
+        {
+            out.insert(k.to_owned(), strip_enc(v));
+        }
+    }
+    out
+}
+
+fn strip_enc(v: &Value) -> Value {
+    match v {
+        Value::Array(arr) => {
+            let mut items: Vec<Value> = arr.iter().map(strip_enc).collect();
+            items.sort_by_key(Value::to_string);
+            Value::Array(items)
+        }
+        Value::Object(map) => {
+            let mut m = Map::new();
+            for (k, val) in map {
+                if matches!(k.as_str(), "enc" | "created_at") {
+                    continue;
+                }
+                m.insert(k.clone(), strip_enc(val));
+            }
+            Value::Object(m)
+        }
+        other => other.clone(),
+    }
+}
+
+/// The age recipient strings in `meta` (`sops.age[*].recipient`), sorted
+/// and deduplicated. Returns `None` when the file uses non-age recipients
+/// or `key_groups` (which cannot be reproduced via `--age` alone).
+pub(super) fn age_only_recipients(meta: &Map<String, Value>) -> Option<Vec<String>> {
+    for &k in KEY_TYPES {
+        if k == "age" {
+            continue;
+        }
+        if let Some(v) = meta.get(k) {
+            let non_empty = match v {
+                Value::Null => false,
+                Value::Array(a) => !a.is_empty(),
+                _ => true,
+            };
+            if non_empty {
+                return None;
+            }
+        }
+    }
+    let arr = meta.get("age").and_then(Value::as_array)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let r = item.get("recipient").and_then(Value::as_str)?;
+        if !r.is_empty() {
+            out.push(r.to_owned());
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+/// Human-readable recipient list from `meta`, for write-gate prompts (v0.2
+/// plan 4.2, 6.1.4).
+pub(super) fn recipient_labels(meta: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for &k in KEY_TYPES {
+        let Some(Value::Array(arr)) = meta.get(k) else {
+            continue;
+        };
+        for item in arr {
+            if let Some(r) = item
+                .get("recipient")
+                .or_else(|| item.get("fp"))
+                .or_else(|| item.get("arn"))
+                .or_else(|| item.get("resource_id"))
+                .or_else(|| item.get("vaultUrl"))
+                .or_else(|| item.get("vault_address"))
+                .and_then(Value::as_str)
+            {
+                out.push(r.to_owned());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// PLAN section 8.1, step 9, on the tree of v0.2 plan 6.1.2 (the

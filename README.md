@@ -122,11 +122,22 @@ group or others. Unknown keys are an error.
 default_store = "main"
 
 [stores.main]
-backend = "sops"                              # "sops" or "pass"
-file = "/etc/nixos/secrets/secrit.yaml"       # an existing sops file
-format = "yaml"                               # optional: "yaml", "json", "dotenv" or "ini"; default: from the file name
+backend = "sops"                              # "sops", "pass" or "secret-service"
+file = "/etc/nixos/secrets/secrit.yaml"       # an existing sops file (single-file formats)
+format = "yaml"                               # optional: "yaml", "json", "dotenv", "ini", "binary" or "yaml-dir"
 sops_config = "/etc/nixos/.sops.yaml"         # optional; default: nearest .sops.yaml upward from `file`
 age_key_file = "~/.config/sops/age/keys.txt"  # optional; default: $XDG_CONFIG_HOME/sops/age/keys.txt
+
+[stores.blobs]
+backend = "sops"
+format = "binary"                             # per-name binary files: <dir>/<NAME>.bin
+dir = "/etc/nixos/secrets/blobs"
+sops_config = "/etc/nixos/.sops.yaml"
+
+[stores.vault]
+backend = "sops"
+format = "yaml-dir"                           # per-name YAML files: <dir>/<NAME>.yaml
+dir = "/etc/nixos/secrets/vault"
 
 [tools]
 sops = "auto"        # "auto" = baked-in path, else PATH; or an absolute path
@@ -136,11 +147,34 @@ gpg = "auto"         # pass stores: "auto" = baked-in path only (no PATH); or an
 timeout_secs = 30
 ```
 
-**Format.** A sops store is YAML, JSON, dotenv or INI. With no `format`, a file name that
-ends in `.json` means JSON, a name that ends in `.env` means dotenv, a name that ends in
-`.ini` means INI, and any other name means YAML. Every sops run names the store's format,
-and `store` and `rm` refuse (exit 3) a file whose content or name does not match it, so a
-write never rewrites a store in another format.
+**Format.** A sops store is YAML, JSON, dotenv, INI, `binary` or `yaml-dir`. With no
+`format`, a file name that ends in `.json` means JSON, a name that ends in `.env` means
+dotenv, a name that ends in `.ini` means INI, and any other name means YAML. Every sops
+run names the store's format, and `store` and `rm` refuse (exit 3) a file whose content or
+name does not match it, so a write never rewrites a store in another format.
+
+**Binary stores (`format = "binary"`).** A binary store is a directory (mode 0700,
+configured with `dir`, not `file`) with one sops binary file per name: `<dir>/<NAME>.bin`.
+Nested names are refused. `secrit store --binary NAME < FILE` reads raw bytes from a pipe
+or file (up to 64 KiB, including NUL bytes and arbitrary binary data; terminal input is
+refused). `--binary` is refused (exit 3) on a store without binary support. `secrit get
+NAME --stdout` writes the exact bytes; the reveal screen shows `NAME (N bytes, binary)`
+and its base64 text. Creating a file uses `.sops.yaml` creation rules; `store --replace`
+refuses if the recipients in `.sops.yaml` differ from the existing file (run `sops
+updatekeys` first). Binary files carry no key-path name binding, so a store with a plugin
+identity refuses `format = "binary"`. `secrit init --format binary --sops-dir PATH` creates
+the directory and prints the `path_regex: <dir>/[^/]+\.bin$` rule.
+
+**Per-name YAML stores (`format = "yaml-dir"`).** A `yaml-dir` store is a directory (mode
+0700, configured with `dir`, not `file`) with one sops YAML file per name:
+`<dir>/<NAME>.yaml`, holding a single top-level key `NAME`. Nested names are refused.
+Before any sops run, secrit checks that the file's only YAML key matches its file name.
+Every write encrypts a fresh file to explicit `--age` recipients with `--config /dev/null`
+and reads back through an ephemeral in-memory X25519 recipient whose stanza is removed
+before the file is placed into the store, so writes do not touch a hardware token and
+every write creates a new data key. Never run `sops set` or `sops edit` on a `yaml-dir`
+file; use `secrit store --replace NAME` instead so the old data key is not reused.
+`secrit wire NAME` prints `sopsFile = ./<dir>/NAME.yaml;` with `format = "yaml"`.
 
 **Dotenv stores.** A dotenv store holds one `NAME=value` line for each name. A name is a
 variable name: a letter, then letters, digits and `_`. It has no `/`, `.` or `-`, and it

@@ -65,7 +65,7 @@ pub fn run(ctx: &Ctx, name: &Name, owner: Option<&str>, format: WireFormat) -> R
             ctx,
             &format!("{name} is not in the store yet; run 'secrit store {name}'"),
         ),
-        Err(BackendError::NoStoreFile(p)) => {
+        Err(BackendError::NoStoreFile(p) | BackendError::NoStoreDir(p)) => {
             warn(
                 ctx,
                 &format!("{} does not exist yet; run 'secrit init'", escape_path(&p)),
@@ -74,7 +74,7 @@ pub fn run(ctx: &Ctx, name: &Name, owner: Option<&str>, format: WireFormat) -> R
         Err(e) => return Err(e.into()),
     }
     if format == WireFormat::Nix {
-        next_steps(ctx, &env)?;
+        next_steps(ctx, &file, &env)?;
     }
     Ok(())
 }
@@ -90,7 +90,11 @@ fn sops_file(ctx: &Ctx, name: &Name) -> Result<(PathBuf, SopsFormat, Option<Name
             // so the message for that format names `sops decrypt`.
             let read = match format {
                 SopsFormat::Ini => format!("sops decrypt {file}"),
-                SopsFormat::Yaml | SopsFormat::Json | SopsFormat::Dotenv => {
+                SopsFormat::Yaml
+                | SopsFormat::Json
+                | SopsFormat::Dotenv
+                | SopsFormat::Binary
+                | SopsFormat::YamlDir => {
                     format!("sops exec-env {file} 'COMMAND'")
                 }
             };
@@ -110,9 +114,8 @@ fn warn(ctx: &Ctx, msg: &str) {
     ctx.status(&format!("secrit: warning: {msg}"));
 }
 
-fn next_steps(ctx: &Ctx, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(), Error> {
+fn next_steps(ctx: &Ctx, file: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(), Error> {
     let store = ctx.store.require_sops()?;
-    let file = &store.file;
     if let Some(repo) = file
         .parent()
         .and_then(|d| Repo::open(d, env).ok().flatten())
@@ -261,7 +264,7 @@ fn nix_stanza(name: &Name, at: &Stanza<'_>, flake: Option<&Path>, owner: &str) -
         .unwrap_or_default();
     format!(
         "sops.secrets.\"{name}\" = {{\n  sopsFile = {source}\n  format = \"{}\";\n{key}  owner = \"{owner}\";\n}};\n",
-        at.format.name()
+        at.format.sops_nix_format()
     )
 }
 
@@ -409,6 +412,28 @@ mod tests {
             "u",
         );
         assert!(s.contains("  format = \"json\";\n"), "{s}");
+        // Binary and yaml-dir per-name stanzas (v0.2 plan 6.1.4, 6.1.6).
+        let bin = stanza(
+            &name("cert"),
+            Path::new("/etc/nixos/secrets/blobs/cert.bin"),
+            SopsFormat::Binary,
+            Some(Path::new("/etc/nixos")),
+            "u",
+        );
+        assert!(
+            bin.contains("  sopsFile = ./secrets/blobs/cert.bin;"),
+            "{bin}"
+        );
+        assert!(bin.contains("  format = \"binary\";\n"), "{bin}");
+        let yd = stanza(
+            &name("tok"),
+            Path::new("/etc/nixos/vault/tok.yaml"),
+            SopsFormat::YamlDir,
+            Some(Path::new("/etc/nixos")),
+            "u",
+        );
+        assert!(yd.contains("  sopsFile = ./vault/tok.yaml;"), "{yd}");
+        assert!(yd.contains("  format = \"yaml\";\n"), "{yd}");
     }
 
     #[test]

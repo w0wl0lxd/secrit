@@ -128,6 +128,7 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
             yes,
             multiline,
             raw,
+            binary,
             extra,
         } => store_command(
             &StoreArgs {
@@ -136,6 +137,7 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
                 yes,
                 multiline,
                 raw,
+                binary,
                 extra,
             },
             ctx_for,
@@ -153,6 +155,7 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
             backend,
             pass_dir,
             sops_file,
+            sops_dir,
             format,
             sops_config,
             age_key,
@@ -166,6 +169,7 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
                 backend: backend.map(backend_kind),
                 pass_dir,
                 sops_file,
+                sops_dir,
                 format,
                 sops_config,
                 age_key,

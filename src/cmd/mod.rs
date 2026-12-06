@@ -227,6 +227,7 @@ pub struct StoreArgs {
     pub yes: bool,
     pub multiline: bool,
     pub raw: bool,
+    pub binary: bool,
     pub extra: Vec<OsString>,
 }
 

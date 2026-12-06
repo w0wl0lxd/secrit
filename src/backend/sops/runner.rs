@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use zeroize::Zeroizing;
+
 use super::format::SopsFormat;
 use super::keys::KeySources;
 use crate::backend::{BackendError, Location, Target, ToolStatus};
@@ -44,6 +46,13 @@ const TOOL: &str = "sops";
 const CHILD_HOME: &str = "/nonexistent";
 /// The cap on the sops output for a new, empty store file.
 pub const MAX_NEW_FILE_BYTES: usize = 1024 * 1024;
+/// The cap on the sops stdout for encrypting a binary value of up to
+/// [`MAX_VALUE_BYTES`] (64 KiB): `ceil(65536 * 4 / 3)` base64 bytes plus a
+/// 16 KiB metadata margin (v0.2 plan 6.1.4).
+pub const MAX_BINARY_ENCRYPT_BYTES: usize = MAX_VALUE_BYTES.div_ceil(3) * 4 + 16 * 1024;
+/// The cap on the sops stdout for encrypting a single-key YAML entry in a
+/// `yaml-dir` store (64 KiB value + YAML escaping/base64 + metadata margin).
+pub const MAX_YAML_ENCRYPT_BYTES: usize = MAX_VALUE_BYTES * 2 + 16 * 1024;
 
 /// How secrit runs sops for one store.
 #[derive(Debug)]
@@ -209,13 +218,211 @@ impl Runner {
         target: Target,
     ) -> Result<ChildOutput, BackendError> {
         let mut cmd = self.command();
+        let input_type = if format == SopsFormat::Binary {
+            "binary"
+        } else {
+            "json"
+        };
         cmd.current_dir("/")
-            .args(["encrypt", "--input-type", "json", "--output-type"])
+            .args(["encrypt", "--input-type", input_type, "--output-type"])
             .arg(format.input_type())
             .arg("--filename-override")
             .arg(file)
             .arg("/dev/stdin");
         self.run(cmd, Some(format.empty_doc()), stdout_cap, "encrypt", target)
+    }
+
+    /// `sops encrypt` of raw binary bytes on stdin using `.sops.yaml` rules
+    /// (for a binary store when non-age recipients are present, or rule
+    /// probing). Uses [`MAX_BINARY_ENCRYPT_BYTES`] (v0.2 plan 6.1.4).
+    pub fn encrypt_binary_with_config(
+        &self,
+        file: &Path,
+        bytes: &[u8],
+        target: Target,
+        secrets: &[&[u8]],
+    ) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+        let mut cmd = self.command();
+        cmd.current_dir("/")
+            .args([
+                "encrypt",
+                "--input-type",
+                "binary",
+                "--output-type",
+                "binary",
+                "--filename-override",
+            ])
+            .arg(file)
+            .arg("/dev/stdin");
+        let out = self.run(
+            cmd,
+            Some(bytes),
+            MAX_BINARY_ENCRYPT_BYTES,
+            "encrypt",
+            target.clone(),
+        )?;
+        if !out.status.success() {
+            return Err(self.failed("encrypt", target, &out, secrets));
+        }
+        Ok(out.stdout)
+    }
+
+    /// `sops encrypt` of raw binary bytes on stdin to explicit `--age`
+    /// recipients with `--config /dev/null`. Uses [`MAX_BINARY_ENCRYPT_BYTES`].
+    pub fn encrypt_binary_age(
+        &self,
+        recipients: &[String],
+        bytes: &[u8],
+        target: Target,
+        secrets: &[&[u8]],
+    ) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+        let mut cmd = self.command_no_config();
+        cmd.current_dir("/")
+            .args([
+                "encrypt",
+                "--input-type",
+                "binary",
+                "--output-type",
+                "binary",
+                "--age",
+            ])
+            .arg(recipients.join(","))
+            .arg("/dev/stdin");
+        let out = self.run(
+            cmd,
+            Some(bytes),
+            MAX_BINARY_ENCRYPT_BYTES,
+            "encrypt",
+            target.clone(),
+        )?;
+        if !out.status.success() {
+            return Err(self.failed("encrypt", target, &out, secrets));
+        }
+        Ok(out.stdout)
+    }
+
+    /// `sops encrypt` of a single-key JSON object `{"NAME": "value"}` into
+    /// YAML to explicit `--age` recipients with `--config /dev/null`
+    /// (`yaml-dir` store, v0.2 plan 6.1.6). Never reads `.sops.yaml`.
+    pub fn encrypt_yaml_age(
+        &self,
+        recipients: &[String],
+        json_doc: &[u8],
+        target: Target,
+        secrets: &[&[u8]],
+    ) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+        let mut cmd = self.command_no_config();
+        cmd.current_dir("/")
+            .args([
+                "encrypt",
+                "--input-type",
+                "json",
+                "--output-type",
+                "yaml",
+                "--age",
+            ])
+            .arg(recipients.join(","))
+            .arg("/dev/stdin");
+        let out = self.run(
+            cmd,
+            Some(json_doc),
+            MAX_YAML_ENCRYPT_BYTES,
+            "encrypt",
+            target.clone(),
+        )?;
+        if !out.status.success() {
+            return Err(self.failed("encrypt", target, &out, secrets));
+        }
+        Ok(out.stdout)
+    }
+
+    /// `sops decrypt` of a whole binary file fed on stdin, returning the
+    /// exact decrypted bytes capped at [`MAX_VALUE_BYTES`].
+    pub fn decrypt_binary(
+        &self,
+        bytes: &[u8],
+        step: &'static str,
+        target: Target,
+        secrets: &[&[u8]],
+    ) -> Result<SecretValue, BackendError> {
+        let mut cmd = self.command();
+        cmd.args([
+            "decrypt",
+            "--input-type",
+            "binary",
+            "--output-type",
+            "binary",
+            "/dev/stdin",
+        ]);
+        self.touch(step, &target)?;
+        let out = self.run(cmd, Some(bytes), MAX_VALUE_BYTES, step, target.clone())?;
+        if !out.status.success() {
+            return Err(self.failed(step, target, &out, secrets));
+        }
+        let mut stdout = out.stdout;
+        Ok(SecretValue::new(std::mem::take(&mut *stdout)))
+    }
+
+    /// Decrypt `bytes` using an ephemeral in-memory one-time age secret key
+    /// passed through `SOPS_AGE_KEY_FILE` (a private 0600 file or memfd),
+    /// with `--config /dev/null` and no store key sources. Used for
+    /// readback of `binary` and `yaml-dir` files without touching the
+    /// owner's key or hardware token (v0.2 plan 6.1.6).
+    pub fn decrypt_with_ephemeral_key(
+        &self,
+        format: SopsFormat,
+        bytes: &[u8],
+        name: Option<&Name>,
+        key_file: &Path,
+        target: Target,
+        secrets: &[&[u8]],
+    ) -> Result<SecretValue, BackendError> {
+        self.check_once()?;
+        let mut cmd = Command::new(&self.sops);
+        cmd.env_clear()
+            .env("SOPS_DISABLE_VERSION_CHECK", "1")
+            .env("HOME", CHILD_HOME)
+            .env("SOPS_AGE_KEY_FILE", key_file)
+            .args(["--config", "/dev/null", "decrypt", "--input-type"])
+            .arg(format.input_type())
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        if format == SopsFormat::Binary {
+            cmd.args(["--output-type", "binary", "/dev/stdin"]);
+        } else {
+            let key = name.expect("yaml-dir readback requires a key name");
+            cmd.args(["--output-type", "json", "--extract"])
+                .arg(key.sops_path())
+                .arg("/dev/stdin");
+        }
+        let out = self.run_unchecked(
+            cmd,
+            Some(bytes),
+            MAX_VALUE_BYTES,
+            "readback decrypt",
+            target.clone(),
+        )?;
+        if !out.status.success() {
+            return Err(self.failed("readback decrypt", target, &out, secrets));
+        }
+        let mut stdout = out.stdout;
+        Ok(SecretValue::new(std::mem::take(&mut *stdout)))
+    }
+
+    fn command_no_config(&self) -> Command {
+        let mut c = Command::new(&self.sops);
+        c.env_clear()
+            .envs(self.child_env.iter().map(|(k, v)| (k, v)))
+            .args(["--config", "/dev/null"])
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        c
     }
 
     /// `sops set` of `name` in the temp copy at `path`, with the value as

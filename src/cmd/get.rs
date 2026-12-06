@@ -112,7 +112,8 @@ pub fn run(ctx: &Ctx, name: &Name, stdout_flag: bool) -> Result<(), Error> {
             .and_then(|()| out.flush())
             .map_err(|e| Error::Failed(format!("could not write to stdout: {e}")))
     } else {
-        reveal(name, &value)
+        let binary_store = ctx.backend.capabilities().binary_values;
+        reveal(name, &value, binary_store)
     }
 }
 
@@ -135,15 +136,25 @@ fn check_stdout_target() -> Result<(), Error> {
 /// Show the value on the alternate screen, wait for one key, then clear it.
 /// Nothing reaches the scrollback. A deferred signal (INT, TERM, HUP, QUIT)
 /// also clears the screen and restores the terminal, then exits 130.
-fn reveal(name: &Name, value: &SecretValue) -> Result<(), Error> {
+/// On a binary-capable store, a binary value (non-UTF-8 or holding NUL /
+/// non-text control bytes) is shown as base64 with its byte count (v0.2
+/// plan 7.3).
+fn reveal(name: &Name, value: &SecretValue, binary_store: bool) -> Result<(), Error> {
     let io = |e: std::io::Error| Error::Failed(format!("terminal error: {e}"));
-    let (shown_value, escaped) = display::render_secret(value.expose());
+    let raw_bytes = value.expose();
+    let show_binary = binary_store && display::is_binary_value(raw_bytes);
+    let (shown_value, escaped) = if show_binary {
+        (display::render_binary_base64(raw_bytes), false)
+    } else {
+        display::render_secret(raw_bytes)
+    };
+    let binary_len = show_binary.then_some(raw_bytes.len());
     let tty = tty::open().map_err(io)?;
     let mut w = &tty;
     // Until the alternate screen is cleared, a signal only sets the flag.
     let critical = signals::Critical::enter();
     w.write_all(ALT_SCREEN_ON).map_err(io)?;
-    let shown = write_screen(&tty, name, &shown_value, escaped)
+    let shown = write_screen(&tty, name, &shown_value, escaped, binary_len)
         .map_err(ReadError::Io)
         .and_then(|()| {
             let _raw = ModeGuard::raw(&tty)?;
@@ -162,8 +173,21 @@ fn reveal(name: &Name, value: &SecretValue) -> Result<(), Error> {
     }
 }
 
-fn write_screen(mut tty: &File, name: &Name, shown: &[u8], escaped: bool) -> std::io::Result<()> {
-    write!(tty, "{}:\r\n\r\n", display::escape(name.as_str()))?;
+fn write_screen(
+    mut tty: &File,
+    name: &Name,
+    shown: &[u8],
+    escaped: bool,
+    binary_len: Option<usize>,
+) -> std::io::Result<()> {
+    match binary_len {
+        Some(n) => write!(
+            tty,
+            "{} ({n} bytes, binary):\r\n\r\n",
+            display::escape(name.as_str())
+        )?,
+        None => write!(tty, "{}:\r\n\r\n", display::escape(name.as_str()))?,
+    }
     tty.write_all(shown)?;
     if escaped {
         tty.write_all(

@@ -55,7 +55,8 @@ use zbus::zvariant::OwnedObjectPath;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, WireSource, WriteReport,
+    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, ValueKind, WireSource,
+    WriteReport,
 };
 use crate::agent;
 use crate::config::{BackendKind, Env, SecretServiceStore, Unlock};
@@ -652,6 +653,7 @@ impl Backend for SecretServiceBackend {
         Capabilities {
             nested_names: false,
             backups: false,
+            binary_values: true,
         }
     }
 
@@ -671,7 +673,8 @@ impl Backend for SecretServiceBackend {
     }
 
     /// A locked collection refuses here, before anyone types a value.
-    fn check_put(&self, name: &Name, mode: PutMode) -> Result<(), BackendError> {
+    fn check_put(&self, name: &Name, mode: PutMode, kind: ValueKind) -> Result<(), BackendError> {
+        self.capabilities().check_value_kind(kind, &self.location)?;
         let n = self.count(name, Need::Unlocked)?;
         if mode == PutMode::CreateOnly && n > 0 {
             return Err(self.exists_error(name));

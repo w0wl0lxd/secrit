@@ -3,11 +3,12 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::process::Command;
 
-use common::{TestEnv, assert_absent, code, run_cmd, stderr};
+use common::{TestEnv, assert_absent, code, run_cmd, sh_quote, stderr};
 
 #[test]
 fn store_ls_rm_round_trip() {
@@ -166,9 +167,9 @@ fn value_never_reaches_child_argv() {
     let wrapper = env.script(
         "sops-wrapper",
         &format!(
-            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\nexec '{}' \"$@\"",
-            log.display(),
-            env.sops.display()
+            "for a in \"$@\"; do printf '%s\\n' \"$a\" >> {}; done\nexec {} \"$@\"",
+            sh_quote(&log),
+            sh_quote(&env.sops)
         ),
     );
     env.write_config_with(&wrapper, "");
@@ -409,13 +410,16 @@ fn get_stdout_to_a_pipe_returns_exact_bytes() {
     let out = env.run(["store", "n", "--raw"], Some(b"exact\nbytes\n"));
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     let dest = env.root.path().join("out.bin");
-    let inner = format!(
-        "'{}' get n --stdout | '{}' > '{}'",
-        common::BIN,
-        common::bin("cat").display(),
-        dest.display()
+    let cat = common::bin("cat");
+    let out = env.under_script_env(
+        "set -- \"$S_BIN\" \"$S_CAT\" \"$S_OUT\"; unset S_BIN S_CAT S_OUT; \
+         \"$1\" get n --stdout | \"$2\" > \"$3\"",
+        &[
+            ("S_BIN", OsStr::new(common::BIN)),
+            ("S_CAT", cat.as_os_str()),
+            ("S_OUT", dest.as_os_str()),
+        ],
     );
-    let out = env.under_script(&inner);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert!(
         std::fs::read(&dest).unwrap() == b"exact\nbytes\n",
@@ -430,23 +434,27 @@ fn get_stdout_refuses_a_shared_file() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("n", b"file-canary-3a1f")), 0);
     let shared = env.root.path().join("shared.out");
-    let inner = format!(
-        "umask 022; '{}' get n --stdout > '{}'",
-        common::BIN,
-        shared.display()
+    let out = env.under_script_env(
+        "umask 022; set -- \"$S_BIN\" \"$S_OUT\"; unset S_BIN S_OUT; \
+         exec \"$1\" get n --stdout > \"$2\"",
+        &[
+            ("S_BIN", OsStr::new(common::BIN)),
+            ("S_OUT", shared.as_os_str()),
+        ],
     );
-    let out = env.under_script(&inner);
     assert_eq!(code(&out), 3, "{}", String::from_utf8_lossy(&out.stdout));
     assert_absent(&out, "file-canary-3a1f");
     assert_eq!(std::fs::read(&shared).unwrap(), b"");
 
     let private = env.root.path().join("private.out");
-    let inner = format!(
-        "umask 077; '{}' get n --stdout > '{}'",
-        common::BIN,
-        private.display()
+    let out = env.under_script_env(
+        "umask 077; set -- \"$S_BIN\" \"$S_OUT\"; unset S_BIN S_OUT; \
+         exec \"$1\" get n --stdout > \"$2\"",
+        &[
+            ("S_BIN", OsStr::new(common::BIN)),
+            ("S_OUT", private.as_os_str()),
+        ],
     );
-    let out = env.under_script(&inner);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
     assert!(
         std::fs::read(&private).unwrap() == b"file-canary-3a1f",
@@ -458,12 +466,16 @@ fn get_stdout_refuses_a_shared_file() {
 fn get_with_tty_refuses_stdout_and_fails_on_missing_names() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("n", b"tty-canary-0b1d")), 0);
-    let inner = format!("'{}' get nope --stdout > /dev/null", common::BIN);
-    let out = env.under_script(&inner);
+    let out = env.under_script_env(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" get nope --stdout > /dev/null",
+        &[("S_BIN", OsStr::new(common::BIN))],
+    );
     assert_eq!(code(&out), 1, "{}", stderr(&out));
     // stdout is the terminal here, so --stdout is refused (T3).
-    let inner = format!("'{}' get n --stdout", common::BIN);
-    let out = env.under_script(&inner);
+    let out = env.under_script_env(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" get n --stdout",
+        &[("S_BIN", OsStr::new(common::BIN))],
+    );
     assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert_absent(&out, "tty-canary-0b1d");
 }

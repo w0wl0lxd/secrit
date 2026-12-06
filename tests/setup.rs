@@ -51,10 +51,14 @@ fn term_while_waiting(mut cmd: Command, args: &[&str], pid_file: &Path) -> Outpu
         .unwrap();
     assert!(st.success());
     let out = child.wait_with_output().unwrap();
-    assert!(
-        !Path::new(&format!("/proc/{hung}")).exists(),
-        "the child outlived secrit"
-    );
+    let hung_alive = Command::new(bin("kill"))
+        .args(["-0", &hung])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!hung_alive, "the child outlived secrit");
     out
 }
 
@@ -1132,6 +1136,22 @@ fn doctor_warns_when_test_hooks_are_compiled_in() {
     if cfg!(feature = "test-hooks") {
         assert!(stdout(&out).contains("test hooks are compiled in"));
     }
+}
+
+/// T39 (v0.2 plan 8.2): on macOS, `doctor` warns that process memory is not
+/// ptrace-protected without mentioning Linux-specific `PR_SET_DUMPABLE`.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_warns_about_macos_hardening() {
+    let env = TestEnv::new();
+    let out = env.run(["doctor", "--json"], None);
+    assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
+    let r = rows(&out);
+    assert_eq!(status_of(&r, "hardening"), ["warn"], "{r:?}");
+    let row = r.iter().find(|x| x["check"] == "hardening").unwrap();
+    let detail = row["detail"].as_str().unwrap();
+    assert!(!detail.contains("PR_SET_DUMPABLE"), "{detail}");
+    assert!(detail.contains("PT_DENY_ATTACH"), "{detail}");
 }
 
 /// The `doctor` agent row says what the gate does (PLAN-v0.2 S1b).

@@ -1276,10 +1276,14 @@ mod tests {
     #[test]
     fn each_key_source_is_one_child_variable() {
         let env = env_of(&[("HOME", "/h")]);
+        let expected_default_age_key = paths::default_age_key_file(&env)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let v01 = KeySources::new(&store(None, SopsKeys::default()), &env);
         assert_eq!(
             vars(&v01),
-            [pair("SOPS_AGE_KEY_FILE", "/h/.config/sops/age/keys.txt")]
+            [pair("SOPS_AGE_KEY_FILE", &expected_default_age_key)]
         );
         assert_eq!(v01.timeout, child::TIMEOUT);
         assert_eq!(v01.prompt_hint(), AGE_KEY_HINT);
@@ -1356,7 +1360,7 @@ mod tests {
         assert_eq!(
             k.plugin().unwrap().plain_sources,
             [
-                PathBuf::from("/h/.config/sops/age/keys.txt"),
+                paths::default_age_key_file(&env).unwrap(),
                 "/h/.ssh/id_ed25519.pub".into(),
                 "/h/.ssh/id_rsa.pub".into(),
             ]

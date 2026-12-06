@@ -510,7 +510,21 @@ impl FileStore {
     }
 }
 
+/// fsync `fd`. On macOS, use `F_FULLFSYNC` so writes reach non-volatile
+/// storage, falling back to `fsync` only when the filesystem does not
+/// support `F_FULLFSYNC` (`ENOTSUP` / `EINVAL`, e.g. ramdisks or tmpfs).
+#[cfg(target_os = "macos")]
+pub fn sync(fd: impl AsFd) -> Result<(), Errno> {
+    let fd = fd.as_fd();
+    match rustix::fs::fcntl_fullfsync(fd) {
+        Ok(()) => Ok(()),
+        Err(Errno::NOTSUP | Errno::INVAL) => fsync(fd),
+        Err(e) => Err(e),
+    }
+}
+
 /// fsync `fd`.
+#[cfg(not(target_os = "macos"))]
 pub fn sync(fd: impl AsFd) -> Result<(), Errno> {
     fsync(fd)
 }
@@ -873,5 +887,14 @@ mod tests {
             ".m.yaml.secrit-00aa.yaml"
         );
         assert_eq!(temp_ignore(), ".*.secrit-*");
+    }
+
+    #[test]
+    fn sync_succeeds_on_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"hello").unwrap();
+        sync(&f).unwrap();
     }
 }

@@ -30,17 +30,50 @@ use crate::signals;
 /// How often a blocked wait checks the signal flag.
 const POLL_NS: i64 = 100_000_000;
 
-/// The longest line the Linux terminal driver keeps in canonical mode. It
-/// silently drops the rest of a longer line, so a line that reaches this
-/// length is refused instead of stored cut short.
+/// The longest line the terminal driver keeps in canonical mode before the
+/// trailing newline. It silently drops (or stops accepting) the rest of a
+/// longer line, so a line that reaches this length is refused instead of
+/// stored cut short.
+///
+/// - Linux: `N_TTY_BUF_SIZE - 1 = 4095`.
+/// - macOS: `PC_MAX_CANON = 1024`, so at most 1023 bytes plus `\n` fit in
+///   one canonical line (v0.2 plan 8.2).
+#[cfg(target_os = "macos")]
+pub const CANON_LINE_MAX: usize = 1023;
+#[cfg(not(target_os = "macos"))]
 pub const CANON_LINE_MAX: usize = 4095;
 
-/// Open the controlling terminal for reading and writing.
+/// Whether `e` means this process has no usable controlling terminal (for
+/// example `ENXIO`, or `EIO` on macOS when `/dev/tty` opens in a detached or
+/// background process group).
+fn is_no_tty_error(e: &io::Error) -> bool {
+    matches!(
+        Errno::from_io_error(e),
+        Some(Errno::NXIO | Errno::IO | Errno::NOTTY)
+    )
+}
+
+/// Map a terminal I/O error during confirmation to either `NO_TTY_REFUSAL`
+/// (exit 3) when the terminal is absent/detached or `Error::Failed` (exit 1).
+fn confirm_io_err(e: io::Error) -> Error {
+    if is_no_tty_error(&e) {
+        Error::Refused(crate::agent::NO_TTY_REFUSAL.into())
+    } else {
+        Error::Failed(format!("could not ask on the terminal: {e}"))
+    }
+}
+
+/// Open the controlling terminal for reading and writing, verifying with
+/// `tcgetattr` that it is usable by this process group (on macOS, opening
+/// `/dev/tty` in a detached/background process group can return a descriptor
+/// whose subsequent `tcgetattr`/`read` fails with `EIO`).
 pub fn open() -> io::Result<File> {
-    std::fs::OpenOptions::new()
+    let tty = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open("/dev/tty")
+        .open("/dev/tty")?;
+    tcgetattr(&tty).map_err(io::Error::from)?;
+    Ok(tty)
 }
 
 /// Write `text` to the terminal and flush it.
@@ -222,11 +255,10 @@ pub fn confirm_typed(question: &str, expected: &str) -> Result<bool, Error> {
     let Ok(tty) = open() else {
         return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
     };
-    let io = |e: io::Error| Error::Failed(format!("could not ask on the terminal: {e}"));
-    let _mode = ModeGuard::line_echo(&tty).map_err(io)?;
+    let _mode = ModeGuard::line_echo(&tty).map_err(confirm_io_err)?;
     crate::testhook::hook("gate-flush");
-    tcflush(&tty, QueueSelector::IFlush).map_err(|e| io(e.into()))?;
-    say(&tty, question).map_err(io)?;
+    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(e.into()))?;
+    say(&tty, question).map_err(confirm_io_err)?;
     let mut buf = [0u8; TYPED_NAME_MAX + 1];
     match read_record(&tty, &mut buf) {
         // One terminal record that ends in the newline.
@@ -238,7 +270,7 @@ pub fn confirm_typed(question: &str, expected: &str) -> Result<bool, Error> {
             Ok(false)
         }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
-        Err(ReadError::Io(e)) => Err(io(e)),
+        Err(ReadError::Io(e)) => Err(confirm_io_err(e)),
     }
 }
 
@@ -271,10 +303,9 @@ pub fn confirm_yes(question: &str) -> Result<bool, Error> {
     let Ok(tty) = open() else {
         return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
     };
-    let io = |e: io::Error| Error::Failed(format!("could not ask on the terminal: {e}"));
-    let _mode = ModeGuard::line_echo(&tty).map_err(io)?;
-    tcflush(&tty, QueueSelector::IFlush).map_err(|e| io(e.into()))?;
-    say(&tty, question).map_err(io)?;
+    let _mode = ModeGuard::line_echo(&tty).map_err(confirm_io_err)?;
+    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(e.into()))?;
+    say(&tty, question).map_err(confirm_io_err)?;
     let mut buf = [0u8; 64];
     let mut len = 0;
     match read_line(&tty, &mut buf, &mut len) {
@@ -286,7 +317,7 @@ pub fn confirm_yes(question: &str) -> Result<bool, Error> {
             Ok(false)
         }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
-        Err(ReadError::Io(e)) => Err(io(e)),
+        Err(ReadError::Io(e)) => Err(confirm_io_err(e)),
     }
 }
 
@@ -298,7 +329,9 @@ pub fn is_yes(answer: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_yes, typed_matches};
+    use super::{CANON_LINE_MAX, confirm_io_err, is_yes, typed_matches};
+    use crate::error::Error;
+    use rustix::io::Errno;
 
     #[test]
     fn only_y_and_yes_confirm() {
@@ -327,5 +360,22 @@ mod tests {
         ] {
             assert!(!typed_matches(line, "github-token"), "{line:?}");
         }
+    }
+
+    #[test]
+    fn detached_tty_errors_map_to_no_tty_refusal() {
+        for errno in [Errno::IO, Errno::NXIO, Errno::NOTTY] {
+            let err = confirm_io_err(std::io::Error::from(errno));
+            assert!(
+                matches!(err, Error::Refused(ref msg) if msg == crate::agent::NO_TTY_REFUSAL),
+                "{errno:?}: {err:?}"
+            );
+        }
+        let other = confirm_io_err(std::io::Error::from(Errno::PERM));
+        assert!(matches!(other, Error::Failed(_)), "{other:?}");
+        #[cfg(target_os = "macos")]
+        assert_eq!(CANON_LINE_MAX, 1023);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(CANON_LINE_MAX, 4095);
     }
 }

@@ -149,14 +149,10 @@ pub fn detect_tty(tty_opens: bool) -> Option<Agent> {
     detect_with(&|k| std::env::var_os(k), &ancestor_agent, tty_opens)
 }
 
-/// Whether this process has a controlling terminal it can open.
+/// Whether this process has a controlling terminal it can open and query.
 #[must_use]
 pub fn tty_opens() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .is_ok()
+    crate::tty::open().is_ok()
 }
 
 /// What the write gate does (PLAN-v0.2 4.1).

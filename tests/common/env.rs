@@ -210,17 +210,18 @@ impl Dirs {
         }
     }
 
-    /// Run `inner` through `/bin/sh` under util-linux `script`, which gives
-    /// it a controlling terminal, with `input` typed into that terminal.
-    /// Panics when `script` is missing, so a pty test never passes unrun.
+    /// Run `inner` through `/bin/sh` under `script` (util-linux on Linux,
+    /// BSD `script` on macOS), which gives it a controlling terminal, with
+    /// `input` typed into that terminal. Panics when `script` is missing, so
+    /// a pty test never passes unrun.
     pub fn under_script(&self, inner: &str) -> Output {
         self.under_script_with(inner, b"")
     }
 
     pub fn under_script_with(&self, inner: &str, input: &[u8]) -> Output {
         run_cmd(
-            self.script_cmd(),
-            ["-q", "-e", "-c", inner, "/dev/null"],
+            self.script_cmd_for(&self.cmd(), inner),
+            std::iter::empty::<&str>(),
             Some(input),
         )
     }
@@ -229,9 +230,9 @@ impl Dirs {
     /// joins a command's arguments into one shell string, so a path or a
     /// name reaches `inner` safely only as a variable.
     pub fn under_script_env(&self, inner: &str, envs: &[(&str, &OsStr)]) -> Output {
-        let mut s = self.script_cmd();
+        let mut s = self.script_cmd_for(&self.cmd(), inner);
         s.envs(envs.iter().copied());
-        run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], None)
+        run_cmd(s, std::iter::empty::<&str>(), None)
     }
 
     /// [`Self::under_script_env`], with `input` typed into the terminal.
@@ -241,9 +242,9 @@ impl Dirs {
         envs: &[(&str, &OsStr)],
         input: &[u8],
     ) -> Output {
-        let mut s = self.script_cmd();
+        let mut s = self.script_cmd_for(&self.cmd(), inner);
         s.envs(envs.iter().copied());
-        run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], Some(input))
+        run_cmd(s, std::iter::empty::<&str>(), Some(input))
     }
 
     /// [`Self::under_script`], with `script`'s stdin held open until it
@@ -292,23 +293,22 @@ impl Dirs {
         }
     }
 
-    /// util-linux `script` with the secrit environment and `/bin/sh` as its
-    /// shell, in the temp root.
-    fn script_cmd(&self) -> Command {
-        self.script_base(&self.cmd())
-    }
-
     /// `script` running `inner` through `/bin/sh`, with the environment of
-    /// `base`.
+    /// `base`. Uses util-linux `script -q -e -c <cmd> /dev/null` on Linux and
+    /// BSD `script -q /dev/null /bin/sh -c <cmd>` on macOS (macOS 13+ BSD
+    /// `script` propagates the child's exit code directly).
     pub fn script_cmd_for(&self, base: &Command, inner: &str) -> Command {
         let mut s = self.script_base(base);
+        #[cfg(target_os = "macos")]
+        s.args(["-q", "/dev/null", "/bin/sh", "-c", inner]);
+        #[cfg(not(target_os = "macos"))]
         s.args(["-q", "-e", "-c", inner, "/dev/null"]);
         s
     }
 
     fn script_base(&self, base: &Command) -> Command {
         let script = which::which("script")
-            .expect("util-linux 'script' is needed for the pty tests; run in 'nix develop'");
+            .expect("'script' is needed for the pty tests; run in 'nix develop' on Linux or ensure /usr/bin/script is on PATH on macOS");
         let mut s = Command::new(script);
         s.env_clear();
         for (k, v) in base.get_envs() {
@@ -732,11 +732,36 @@ impl TestEnv {
     }
 }
 
-/// `cmd` in a new session with no controlling terminal (util-linux
-/// `setsid -w`), so a no-tty case is tested even from a terminal.
+/// `cmd` in a new session with no controlling terminal, so a no-tty case is
+/// tested even when the test runner itself runs inside a terminal.
+///
+/// On Linux this uses util-linux `setsid -w`. On macOS (which lacks a
+/// `setsid` command), it falls back to `setsid` if installed on `PATH`, or
+/// `python3` with `subprocess.run(..., start_new_session=True)` so no-tty
+/// tests run on macOS too without needing `unsafe` `pre_exec`.
 pub fn no_tty(cmd: &Command) -> Command {
-    let mut c = Command::new(bin("setsid"));
-    c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+    #[cfg(target_os = "macos")]
+    let mut c = if let Ok(setsid) = which::which("setsid") {
+        let mut c = Command::new(setsid);
+        c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+        c
+    } else {
+        let py = which::which("python3").unwrap_or_else(|_| PathBuf::from("/usr/bin/python3"));
+        let mut c = Command::new(py);
+        c.args([
+            "-c",
+            "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)",
+        ])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut c = {
+        let mut c = Command::new(bin("setsid"));
+        c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+        c
+    };
     c.env_clear();
     for (k, v) in cmd.get_envs() {
         if let Some(v) = v {

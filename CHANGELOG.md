@@ -8,6 +8,32 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- macOS port and GitHub Actions macOS CI job (v0.2 plan 8.2, S17):
+  - Lock directory fallback on macOS: when `XDG_RUNTIME_DIR` is unset, `resolve_runtime_dir`
+    falls back to `$TMPDIR` only when it canonicalizes strictly under
+    `/private/var/folders/` and passes `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fstat`
+    ownership (`getuid()`) and exact mode `0700` checks (surfacing invalid candidates as
+    `LockError::UnsafeDir`).
+  - Durable sync on macOS: `atomic::sync` calls `rustix::fs::fcntl_fullfsync` (`F_FULLFSYNC`),
+    falling back to `fsync` only on `ENOTSUP` / `EINVAL`.
+  - macOS terminal handling: per-OS `CANON_LINE_MAX` (`1023` on macOS for `PC_MAX_CANON = 1024`,
+    `4095` on Linux); `tty::open`, `confirm_typed`, and `confirm_yes` treat detached/background
+    `EIO` / `ENXIO` / `ENOTTY` as `NO_TTY_REFUSAL` (exit 3).
+  - macOS hardening warning: `HardenReport::warnings` on macOS reports the lack of
+    `PT_DENY_ATTACH` (which requires `unsafe` code, forbidden by the crate) instead of the
+    Linux-specific `PR_SET_DUMPABLE` message (T39).
+  - macOS default sops age key path: `$XDG_CONFIG_HOME/sops/age/keys.txt`, else
+    `~/Library/Application Support/sops/age/keys.txt` (matching sops / Go's
+    `os.UserConfigDir()`).
+  - Cross-platform test harness: `tests/common/env.rs` invokes BSD
+    `script -q /dev/null /bin/sh -c …` on macOS and detaches `no_tty` sessions without
+    util-linux `setsid`; Linux-only `/proc` and Secret Service tests are gated with
+    `#[cfg(target_os = "linux")]`.
+  - Flake and CI: `flake.nix` adds `aarch64-darwin` to `packages`, `apps`, and `devShells`,
+    widens `meta.platforms` to `unix`, and makes Linux-only `testTools` / `testEnv`
+    conditional on `stdenv.hostPlatform.isLinux`; `.github/workflows/ci.yml` adds a `macos`
+    job (`macos-15`) running `fmt`, `clippy`, and `cargo nextest run --all-features --locked`
+    inside `nix develop`.
 - Install without Nix, `PATH` tool trust, shim refusal, Linux `/run/user/<uid>` lock
   fallback, and CI release builds (v0.2 plan S16):
   - `sops`, `age-keygen` and `gpg` resolved from `PATH` pass the same ownership and mode

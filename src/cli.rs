@@ -125,16 +125,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the sops-nix stanza for a secret; changes nothing
+    /// Print consumer wiring for a secret (sops-nix, home-manager, systemd, compose, k8s, dotenv); changes nothing
     Wire {
         /// The secret name
         name: String,
-        /// The owner of /run/secrets/NAME [default: the current user]
+        /// The owner of /run/secrets/NAME for nix/systemd [default: the current user]
         #[arg(long, value_name = "USER")]
         owner: Option<String>,
         /// The output form
         #[arg(long, value_enum, default_value_t = WireFormat::Nix)]
         format: WireFormat,
+        /// With --format systemd-creds: emit the per-user form (systemd 256+)
+        #[arg(long)]
+        user: bool,
     },
     /// Run a command with secrets in sealed memfds (--file) or in its environment (--env); its output is masked
     Run {
@@ -162,12 +165,42 @@ pub enum Command {
     },
 }
 
+#[allow(clippy::doc_markdown, reason = "doc comments are clap help text")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WireFormat {
-    /// A sops-nix `sops.secrets` stanza
+    /// A NixOS sops-nix `sops.secrets` stanza
     Nix,
+    /// A home-manager sops-nix `sops.secrets` stanza
+    Hm,
     /// A shell assignment: `NAME_FILE=/run/secrets/NAME`
     Env,
+    /// A NixOS sops-nix stanza plus `LoadCredential=ID:/run/secrets/NAME`
+    Systemd,
+    /// A `systemd-creds encrypt` command plus `LoadCredentialEncrypted=ID`
+    SystemdCreds,
+    /// A Docker Compose `secrets:` block plus `secrit run --env ... -- docker compose up -d`
+    Compose,
+    /// A `secrit run --file` command piping to `kubectl create secret generic`
+    K8s,
+    /// Print-only dotenv wiring: `sops exec-env` for a dotenv store, else `secrit run --env`
+    Dotenv,
+}
+
+impl WireFormat {
+    /// The CLI spelling of this format, for error messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WireFormat::Nix => "nix",
+            WireFormat::Hm => "hm",
+            WireFormat::Env => "env",
+            WireFormat::Systemd => "systemd",
+            WireFormat::SystemdCreds => "systemd-creds",
+            WireFormat::Compose => "compose",
+            WireFormat::K8s => "k8s",
+            WireFormat::Dotenv => "dotenv",
+        }
+    }
 }
 
 #[allow(clippy::doc_markdown, reason = "doc comments are clap help text")]

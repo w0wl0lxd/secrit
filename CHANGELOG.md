@@ -8,6 +8,19 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `secrit wire` targets `hm`, `systemd`, `systemd-creds` (with `--user`), `compose`,
+  `k8s`, and print-only `dotenv` (v0.2 plan S15).
+  - Refactored `src/cmd/wire.rs` into `src/wire/{mod,nix,hm,env,systemd,compose,k8s,dotenv}.rs`.
+  - Formats requiring `WireSource::SopsFile` (`nix`, `hm`, `env`, `systemd`) exit 3 on
+    opaque (`secret-service`, `pass`) and whole-file (`dotenv`, `ini`) stores and name the
+    backend-independent formats (`systemd-creds`, `compose`, `k8s`, `dotenv`).
+  - Nested names map `/` to `_` in environment variables (`A_B_FILE=/run/secrets/a/b`) and
+    systemd credential IDs (`LoadCredential=a_b:/run/secrets/a/b`), with store-wide
+    collision detection that exits 3 and names both colliding secrets (e.g. `a/b` and
+    `a_b`).
+  - `dotenv` prints `sops exec-env FILE 'CMD'` on a dotenv store and
+    `secrit ... run --env VAR=NAME -- CMD` on any other store, writing no file and
+    printing no value.
 - `secrit store --binary NAME`, binary sops stores (`format = "binary"`), and per-name YAML
   sops stores (`format = "yaml-dir"`) (v0.2 plan S9).
   - `store --binary` reads up to 64 KiB of raw bytes from stdin (pipe or file only;

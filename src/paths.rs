@@ -20,8 +20,15 @@ pub fn default_age_key_file(env: &Env) -> Option<PathBuf> {
         .map(|c| c.join("sops").join("age").join("keys.txt"))
 }
 
-/// The directory of the lock files: `$XDG_RUNTIME_DIR`.
+/// The directory of the lock files: `$XDG_RUNTIME_DIR`, or on Linux
+/// `/run/user/<uid>` when it exists, is owned by this user and has mode
+/// 0700 (v0.2 plan 8.2).
 pub fn runtime_dir(env: &Env) -> Option<PathBuf> {
+    crate::lock::runtime_dir(env).ok()
+}
+
+/// `$XDG_RUNTIME_DIR` when it is set to an absolute path, without fallback.
+pub fn xdg_runtime_dir(env: &Env) -> Option<PathBuf> {
     abs_var(env, "XDG_RUNTIME_DIR")
 }
 
@@ -77,9 +84,16 @@ mod tests {
         );
         assert_eq!(backup_dir(&env_of(&[("HOME", "h")])), None);
         assert_eq!(
+            xdg_runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "/run/u")])).as_deref(),
+            Some(Path::new("/run/u"))
+        );
+        assert_eq!(
+            xdg_runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "run")])),
+            None
+        );
+        assert_eq!(
             runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "/run/u")])).as_deref(),
             Some(Path::new("/run/u"))
         );
-        assert_eq!(runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "run")])), None);
     }
 }

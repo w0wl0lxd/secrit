@@ -16,11 +16,15 @@ use rustix::fs::{Dev, FlockOperation, Mode, OFlags, flock, openat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
+use crate::config::Env;
+
 const POLL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    #[error("XDG_RUNTIME_DIR is not set to an absolute path; secrit does not fall back to /tmp")]
+    #[error(
+        "XDG_RUNTIME_DIR is not set to an absolute path (and no private /run/user/<uid> directory exists); set XDG_RUNTIME_DIR to a mode 0700 directory you own (secrit does not fall back to /tmp)"
+    )]
     NoRuntimeDir,
     #[error("refusing lock directory {}: {reason}", path.display())]
     UnsafeDir { path: PathBuf, reason: &'static str },
@@ -33,6 +37,53 @@ pub enum LockError {
     Timeout { path: PathBuf, secs: u64 },
     #[error("interrupted by a signal while waiting for the lock; nothing was written")]
     Interrupted,
+}
+
+/// Resolve the base directory for lock files (v0.2 plan 8.2):
+/// `$XDG_RUNTIME_DIR` when it is set to an absolute path; else on Linux,
+/// `/run/user/<uid>` when it exists, is not a symlink, is owned by this uid
+/// and has exact mode 0700.
+pub fn runtime_dir(env: &Env) -> Result<PathBuf, LockError> {
+    if let Some(dir) = env("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let uid = rustix::process::getuid().as_raw();
+        let fallback = PathBuf::from(format!("/run/user/{uid}"));
+        check_linux_fallback(&fallback, uid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(LockError::NoRuntimeDir)
+    }
+}
+
+/// Check a candidate `/run/user/<uid>` fallback directory: it must exist, be
+/// a real directory (not a symlink), be owned by `uid`, and have mode 0700
+/// (v0.2 plan 8.2).
+#[cfg(any(target_os = "linux", test))]
+fn check_linux_fallback(dir: &Path, uid: u32) -> Result<PathBuf, LockError> {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return Err(LockError::NoRuntimeDir);
+    };
+    let bad = |reason| LockError::UnsafeDir {
+        path: dir.to_path_buf(),
+        reason,
+    };
+    if !meta.is_dir() {
+        return Err(bad("not a directory (or a symlink)"));
+    }
+    if meta.uid() != uid {
+        return Err(bad("owned by another user"));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        return Err(bad("mode must be 0700"));
+    }
+    Ok(dir.to_path_buf())
 }
 
 /// A held lock. Dropping it closes the file, which releases the `flock`.
@@ -207,6 +258,52 @@ mod tests {
         let p = lock_path(rt.path(), 1, 2, OsStr::new("s.yaml"));
         assert!(matches!(
             acquire(&p, Duration::from_millis(10)),
+            Err(LockError::UnsafeDir { .. })
+        ));
+    }
+
+    /// v0.2 plan 8.2 (S16): fallback to `/run/user/<uid>` succeeds when the
+    /// directory exists, is owned by the uid and has mode 0700, and refuses
+    /// any other mode, a symlink, or another owner.
+    #[test]
+    fn linux_fallback_requires_owned_0700_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let missing = root.path().join("missing");
+        assert!(matches!(
+            check_linux_fallback(&missing, uid),
+            Err(LockError::NoRuntimeDir)
+        ));
+
+        let good = root.path().join("run-user");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(check_linux_fallback(&good, uid).unwrap(), good);
+
+        // Any mode other than 0700 is refused.
+        for bad_mode in [0o755, 0o750, 0o770, 0o777, 0o500] {
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = check_linux_fallback(&good, uid).unwrap_err();
+            assert!(
+                matches!(err, LockError::UnsafeDir { .. }),
+                "mode {bad_mode:o}: {err}"
+            );
+            assert!(err.to_string().contains("0700"), "mode {bad_mode:o}: {err}");
+        }
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Another owner is refused.
+        let other_uid = uid.wrapping_add(1);
+        assert!(matches!(
+            check_linux_fallback(&good, other_uid),
+            Err(LockError::UnsafeDir { .. })
+        ));
+
+        // A symlink to a 0700 directory is refused.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert!(matches!(
+            check_linux_fallback(&link, uid),
             Err(LockError::UnsafeDir { .. })
         ));
     }

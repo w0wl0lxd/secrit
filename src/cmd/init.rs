@@ -412,7 +412,8 @@ fn pass_steps(
     };
     let tools_config = existing.map_or_else(ToolsConfig::default, |c| c.tools.clone());
     let lock_timeout = existing.map_or(Duration::from_secs(30), |c| c.lock_timeout);
-    let gpg = tools::resolve(tools::GPG, &tools_config.gpg, None)?;
+    let path_env = env("PATH");
+    let gpg = tools::resolve(tools::GPG, &tools_config.gpg, path_env.as_deref())?;
     let backend = PassBackend::new(&store, gpg.path.clone(), lock_timeout, &env)?;
     let (a, b, c) = backend.gpg_version()?;
     out.note(&format!(

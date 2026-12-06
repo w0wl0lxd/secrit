@@ -1,0 +1,19 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist' (v0.2 plan 8.1).
+# Build-only in CI until Q29 lifts the publish hold; publish = false stays in
+# Cargo.toml, so dist = true opts the crate in (V27).
+[dist]
+cargo-dist-version = "0.33.0"
+ci = "github"
+allow-dirty = ["ci"]
+dist = true
+installers = []
+targets = [
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+]
+pr-run-mode = "plan"
+install-updater = false

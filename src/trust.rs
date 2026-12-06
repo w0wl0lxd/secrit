@@ -1,12 +1,14 @@
 //! Ownership and mode checks for files that steer secrit but are not the
-//! store file: a configured `tools.sops` binary (SEC-10) and the `.sops.yaml`
-//! that secrit passes to sops (SEC-12), and the sops key sources of v0.2
-//! (plan 6.2): a key command and an age plugin directory.
+//! store file: a configured or `PATH` tool binary (SEC-10, v0.2 plan 8.1),
+//! the `.sops.yaml` that secrit passes to sops (SEC-12), and the sops key
+//! sources of v0.2 (plan 6.2): a key command and an age plugin directory.
 //!
 //! The rule: after symlinks are followed, the file is a regular file owned by
 //! this user or root, and neither the file nor its directory is writable by
 //! group or others (a sticky directory is accepted). A Nix store path passes:
-//! it is root-owned and read-only.
+//! it is root-owned and read-only. For a symlinked tool, the directory that
+//! holds the link is checked too, so a symlink inside a group-writable
+//! directory cannot be swapped for another target.
 
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
@@ -53,6 +55,23 @@ pub enum TrustError {
 
 const STICKY: u32 = 0o1000;
 
+/// Check that the directory `dir` (after following symlinks) is owned by
+/// this user, root, or the Nix store, and is not writable by group or others
+/// (unless sticky).
+fn check_parent_dir(dir: &Path) -> Result<(), TrustError> {
+    let dir = std::fs::canonicalize(dir)?;
+    let dmeta = std::fs::metadata(&dir)?;
+    if !owner_ok(&dir, &dmeta) {
+        return Err(TrustError::Unsafe("its directory is owned by another user"));
+    }
+    if dmeta.mode() & 0o022 != 0 && dmeta.mode() & STICKY == 0 {
+        return Err(TrustError::Unsafe(
+            "its directory is writable by group or others",
+        ));
+    }
+    Ok(())
+}
+
 /// Check `path` by the rule above. Returns the resolved target.
 pub fn check_file(path: &Path) -> Result<PathBuf, TrustError> {
     let target = std::fs::canonicalize(path)?;
@@ -66,18 +85,13 @@ pub fn check_file(path: &Path) -> Result<PathBuf, TrustError> {
     if meta.mode() & 0o022 != 0 {
         return Err(TrustError::Unsafe("writable by group or others"));
     }
+    if let Some(link_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_parent_dir(link_dir)?;
+    }
     let dir = target
         .parent()
         .ok_or(TrustError::Unsafe("it has no parent directory"))?;
-    let dmeta = std::fs::metadata(dir)?;
-    if !owner_ok(dir, &dmeta) {
-        return Err(TrustError::Unsafe("its directory is owned by another user"));
-    }
-    if dmeta.mode() & 0o022 != 0 && dmeta.mode() & STICKY == 0 {
-        return Err(TrustError::Unsafe(
-            "its directory is writable by group or others",
-        ));
-    }
+    check_parent_dir(dir)?;
     Ok(target)
 }
 
@@ -226,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_symlink_is_judged_by_its_target() {
+    fn a_symlink_is_judged_by_its_target_and_its_own_directory() {
         let d = tempfile::tempdir().unwrap();
         let shared = d.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
@@ -234,10 +248,24 @@ mod tests {
         std::fs::write(&f, "x").unwrap();
         chmod(&f, 0o644);
         chmod(&shared, 0o777);
-        let link = d.path().join("link");
+        let link_dir = d.path().join("links");
+        std::fs::create_dir(&link_dir).unwrap();
+        let link = link_dir.join("link");
         std::os::unix::fs::symlink(&f, &link).unwrap();
-        chmod(d.path(), 0o700);
+        chmod(&link_dir, 0o700);
         assert!(matches!(check_file(&link), Err(TrustError::Unsafe(_))));
         chmod(&shared, 0o700);
+        assert!(check_file(&link).is_ok());
+
+        // A symlink inside a group-writable directory pointing to a safe
+        // target is still refused: another user could retarget the link.
+        chmod(&link_dir, 0o775);
+        assert!(matches!(
+            check_file(&link),
+            Err(TrustError::Unsafe(
+                "its directory is writable by group or others"
+            ))
+        ));
+        chmod(&link_dir, 0o700);
     }
 }

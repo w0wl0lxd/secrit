@@ -104,11 +104,17 @@ With Cargo (Rust 1.98 or newer):
 cargo install --locked --path .
 ```
 
-A Cargo build has no baked-in tool paths. secrit then uses the first `sops` on `PATH` and
-prints a warning. Set `tools.sops` in the config to an absolute path to remove the
-warning. secrit runs sops with a cleared environment, so a version-manager shim (mise,
-asdf) that needs `PATH` or `HOME` can fail; point `tools.sops` at the real binary. secrit
-needs sops 3.11 or newer.
+Without Nix, install `sops` and `age` (for sops stores) or `gnupg` (for pass stores) with
+your system package manager (for example `brew install sops age`, your distribution
+package, or a release binary). A non-Nix build has no baked-in tool paths: secrit resolves
+`sops`, `age-keygen` and `gpg` from `PATH`, checks each binary and its directory with the
+same ownership and mode rule as a configured tool (refusing any unsafe binary with exit 3),
+and prints a warning. Set `tools.sops` or `tools.gpg` in the config to an absolute path to
+pin it and remove the warning; `secrit doctor` shows each tool's source (`baked`, `config`
+or `PATH`). Version-manager shims (`/mise/shims/`, `/.asdf/shims/`, `/aquaproj-aqua/bin/`)
+are refused with exit 3 because secrit runs tools with a cleared environment that lacks
+the real `HOME`; point `tools.<name>` at the real binary (for example the output of
+`mise which sops`). secrit needs sops 3.11 or newer.
 
 ## Configure
 
@@ -129,8 +135,8 @@ sops_config = "/etc/nixos/.sops.yaml"         # optional; default: nearest .sops
 age_key_file = "~/.config/sops/age/keys.txt"  # optional; default: $XDG_CONFIG_HOME/sops/age/keys.txt
 
 [tools]
-sops = "auto"        # "auto" = baked-in path, else PATH; or an absolute path
-gpg = "auto"         # pass stores: "auto" = baked-in path only (no PATH); or an absolute path
+sops = "auto"        # "auto" = baked-in path, else trusted PATH; or an absolute path
+gpg = "auto"         # pass stores: "auto" = baked-in path, else trusted PATH; or an absolute path
 
 [lock]
 timeout_secs = 30
@@ -163,9 +169,10 @@ header, a section twice or a key twice. `sops decrypt --extract '["section"]["ke
 prints one value. sops-nix gives an INI file to a consumer only as one whole file, so
 `secrit wire` refuses an INI store.
 
-Paths must be absolute or start with `~/`. A configured `tools.sops` and the `.sops.yaml`
-must be owned by you, root or the Nix store, and neither the file nor its directory may be
-writable by group or others.
+Paths must be absolute or start with `~/`. Every tool (`tools.sops`, `tools.age_keygen`,
+`tools.gpg`, whether configured or found on `PATH`) and the `.sops.yaml` must be owned by
+you, root or the Nix store, and neither the file nor its directory may be writable by
+group or others. Version-manager shims are refused with exit 3.
 
 A Secret Service store names a collection instead of a file:
 
@@ -421,8 +428,8 @@ recipient key, then writes the config or, when a config exists, prints the
   `/dev/tty` opens, gpg-agent may ask with its own pinentry. That pinentry can be a GUI
   window on your desktop.
 - **gpg runs** with a cleared environment that holds only `GNUPGHOME`, and with
-  `--batch --no-tty`. secrit takes `gpg` from `tools.gpg` or from the path baked into the
-  Nix package, never from `PATH`.
+  `--batch --no-tty`. secrit resolves `gpg` from `tools.gpg`, the path baked into the Nix
+  package, or `PATH` (under the same ownership, mode and no-shim checks as `sops`).
 - **git.** secrit never commits. When `dir` is in a git repository, `store` and `rm` print
   the `git add` and `git commit` commands; run them yourself.
 - `ls` walks `<dir>/<prefix>` (8 levels at most) for `*.gpg` files. It decrypts nothing,
@@ -550,7 +557,11 @@ with the exit code of CMD once CMD has started.
   against](#what-secrit-does-not-protect-against)). `ls`, `doctor` and `wire` work.
 - **Terminal output.** `get` never writes a control character from the value to the
   terminal: it shows `\xNN` in reverse video instead. `ls` escapes names the same way.
-- **The write protocol.** secrit takes a lock in `$XDG_RUNTIME_DIR/secrit/`, copies the
+- **The write protocol.** secrit takes a lock in `$XDG_RUNTIME_DIR/secrit/` (on Linux,
+  when `XDG_RUNTIME_DIR` is unset, it falls back to `/run/user/<uid>/secrit/` if
+  `/run/user/<uid>` exists, is owned by your uid and has mode `0700`; it never falls back
+  to `/tmp`; note that a lock path taken from an environment variable means two processes
+  with different `XDG_RUNTIME_DIR` values take different locks and can race), copies the
   ciphertext to a temp file in the same directory, runs `sops set` on the copy, checks
   the copy (recipients and sops settings unchanged, every other entry unchanged (same
   parsed value), every entry encrypted, the new entry an encrypted string, the value

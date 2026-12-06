@@ -368,7 +368,7 @@ fn bus_path(env: &Env) -> Result<PathBuf, String> {
             parse_bus_address(text)
                 .map_err(|reason| format!("DBUS_SESSION_BUS_ADDRESS={}: {reason}", escape(text)))
         }
-        None => paths::runtime_dir(env)
+        None => paths::xdg_runtime_dir(env)
             .map(|d| d.join("bus"))
             .ok_or_else(|| {
                 "DBUS_SESSION_BUS_ADDRESS is not set and XDG_RUNTIME_DIR is not an absolute path"

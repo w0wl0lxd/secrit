@@ -243,26 +243,18 @@ fn tool_check(
     match tools::resolve(program, setting, env("PATH").as_deref()) {
         Ok(t) => {
             let shown = t.path.display().to_string();
-            if shown.contains("/mise/shims/") {
+            let source = t.source.label();
+            if t.source == ToolSource::Path {
                 r.add(
                     program.name,
                     Status::Warn,
                     format!(
-                        "{shown} is a mise shim; set tools.{} to a Nix store path",
-                        program.config_key
-                    ),
-                );
-            } else if t.source == ToolSource::Path {
-                r.add(
-                    program.name,
-                    Status::Warn,
-                    format!(
-                        "{shown} from PATH; install secrit with Nix to pin it, or set tools.{}",
+                        "{shown} ({source}; install secrit with Nix to pin it, or set tools.{})",
                         program.config_key
                     ),
                 );
             } else {
-                r.add(program.name, Status::Ok, shown);
+                r.add(program.name, Status::Ok, format!("{shown} ({source})"));
             }
             Some(t)
         }
@@ -293,53 +285,79 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// T18: a tool found on PATH, or a mise shim, is a warning; a configured
-    /// path is not. The Nix check bakes the sops path into the binary, so
-    /// only a unit test with no baked path reaches the PATH branch.
+    /// T18, v0.2 plan 8.1: a tool row shows its source (`baked`, `config` or
+    /// `PATH`), warns on `PATH`, and fails on a refused version-manager shim
+    /// or a tool in a group-writable directory.
     #[test]
-    fn tool_rows_warn_on_path_fallback_and_shims() {
+    fn tool_rows_show_source_and_refuse_shims() {
         let d = tempfile::tempdir().unwrap();
         let tool = |dir: &Path| {
             std::fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             let p = dir.join("secrit-fake-tool");
             std::fs::write(&p, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
+        let row = |program: tools::Program,
+                   setting: &crate::config::ToolSetting,
+                   path_dir: &Path|
+         -> (Option<ResolvedTool>, crate::report::Row) {
+            let mut r = Report::default();
+            let path_env = path_dir.as_os_str().to_owned();
+            let env = move |k: &str| (k == "PATH").then(|| path_env.clone());
+            let found = tool_check(&mut r, program, setting, &env, true);
+            assert_eq!(r.rows().len(), 1, "{:?}", r.rows());
+            (found, r.rows()[0].clone())
+        };
         let program = tools::Program {
             name: "secrit-fake-tool",
             config_key: "sops",
             baked: None,
-            path_fallback: true,
-        };
-        let row = |setting: &crate::config::ToolSetting, path_dir: &Path| {
-            let mut r = Report::default();
-            let path_env = path_dir.as_os_str().to_owned();
-            let env = move |k: &str| (k == "PATH").then(|| path_env.clone());
-            assert!(tool_check(&mut r, program, setting, &env, true).is_some());
-            assert_eq!(r.rows().len(), 1, "{:?}", r.rows());
-            r.rows()[0].clone()
         };
         let auto = crate::config::ToolSetting::Auto;
 
         let bin = d.path().join("bin");
         tool(&bin);
-        let r = row(&auto, &bin);
+        let (found, r) = row(program, &auto, &bin);
+        assert!(found.is_some());
         assert_eq!(r.check, "secrit-fake-tool");
         assert_eq!(r.status, Status::Warn);
-        assert!(r.detail.contains("from PATH"), "{}", r.detail);
+        assert!(r.detail.contains("(PATH;"), "{}", r.detail);
 
         let shims = d.path().join("mise").join("shims");
         tool(&shims);
-        let r = row(&auto, &shims);
-        assert_eq!(r.status, Status::Warn);
-        assert!(r.detail.contains("is a mise shim"), "{}", r.detail);
+        let (found, r) = row(program, &auto, &shims);
+        assert!(found.is_none());
+        assert_eq!(r.status, Status::Fail);
+        assert!(
+            r.detail.contains("is a version-manager shim"),
+            "{}",
+            r.detail
+        );
 
         let pinned = d.path().join("pinned");
-        std::fs::create_dir_all(&pinned).unwrap();
-        std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(0o755)).unwrap();
         let configured = crate::config::ToolSetting::Path(tool(&pinned));
-        let r = row(&configured, &bin);
+        let (found, r) = row(program, &configured, &bin);
+        assert!(found.is_some());
         assert_eq!(r.status, Status::Ok, "{}", r.detail);
+        assert!(r.detail.ends_with(" (config)"), "{}", r.detail);
+
+        let baked_dir = d.path().join("baked");
+        let baked_path: &'static str = Box::leak(
+            tool(&baked_dir)
+                .to_str()
+                .unwrap()
+                .to_owned()
+                .into_boxed_str(),
+        );
+        let baked_prog = tools::Program {
+            baked: Some(baked_path),
+            ..program
+        };
+        let (found, r) = row(baked_prog, &auto, &bin);
+        assert!(found.is_some());
+        assert_eq!(r.status, Status::Ok, "{}", r.detail);
+        assert!(r.detail.ends_with(" (baked)"), "{}", r.detail);
     }
 }

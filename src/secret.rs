@@ -89,10 +89,11 @@ impl SecretValue {
     /// The value is always a JSON string, never a number or a boolean (F5).
     pub fn to_json_string(&self) -> Result<Zeroizing<Vec<u8>>, InputError> {
         let s = std::str::from_utf8(self.expose()).map_err(|_| InputError::NotUtf8)?;
-        // Escaping at most doubles the allowed characters (tab, newline, CR,
-        // quote, backslash); reserve that much so the buffer never reallocates
-        // and leaves an unzeroized copy behind.
-        let mut out = Zeroizing::new(Vec::with_capacity(s.len() * 2 + 2));
+        // Escaping any C0 control character takes up to 6 bytes (`\u00XX`);
+        // reserve that worst case so the buffer never reallocates and leaves
+        // an unzeroized heap copy behind.
+        let cap = s.len().saturating_mul(6).saturating_add(2);
+        let mut out = Zeroizing::new(Vec::with_capacity(cap));
         serde_json::to_writer(&mut *out, s)
             .map_err(|_| InputError::Io("JSON encoding failed".into()))?;
         Ok(out)
@@ -374,6 +375,15 @@ mod tests {
             let json = SecretValue::new(input.to_vec()).to_json_string().unwrap();
             assert!(json.as_slice() == want.as_bytes(), "JSON encoding mismatch");
         }
+    }
+
+    #[test]
+    fn json_encoding_never_reallocates_for_control_chars() {
+        let raw: Vec<u8> = (0x01u8..=0x1f).collect();
+        let expected_cap = raw.len().saturating_mul(6).saturating_add(2);
+        let json = SecretValue::new(raw).to_json_string().unwrap();
+        assert_eq!(json.capacity(), expected_cap);
+        assert!(json.len() <= expected_cap);
     }
 
     #[test]

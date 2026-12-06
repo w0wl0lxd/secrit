@@ -217,11 +217,13 @@ pub fn replace_without_backup_needs_a_confirmation<F: Fixture>() {
     assert_stored(&f, n, b"old");
 
     // On a terminal, "n" keeps the old value and nothing reads a value.
-    let inner = format!(
-        "exec {} store {n} --replace",
-        super::env::sh_quote(std::path::Path::new(BIN)),
-    );
-    let out = f.dirs().under_script_with(&inner, b"n\n");
+    let mut base = f.dirs().cmd();
+    base.env("S_BIN", BIN).env("S_NAME", n);
+    let inner =
+        "set -- \"$S_BIN\" \"$S_NAME\"; unset S_BIN S_NAME; exec \"$1\" store \"$2\" --replace";
+    let out = f
+        .dirs()
+        .under_script_answer(&base, inner, b"[y/N] ", b"n\n");
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(text.contains("no backup; the old value is gone"), "{text}");
     assert!(text.contains("not replaced"), "{text}");

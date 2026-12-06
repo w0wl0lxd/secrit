@@ -132,7 +132,7 @@ fn key_source_rows(r: &mut Report, name: &dyn Fn(&str) -> String, backend: &Sops
     }
     if let Some(c) = keys.key_cmd() {
         match keys::check_key_cmd(c) {
-            Ok(()) => {
+            Ok(target) => {
                 r.add(
                     name("key command"),
                     Status::Ok,
@@ -141,9 +141,11 @@ fn key_source_rows(r: &mut Report, name: &dyn Fn(&str) -> String, backend: &Sops
                         c.display()
                     ),
                 );
-                // Only a command that passed the check is opened: a FIFO
-                // with no writer would block the read.
-                let (status, detail) = key_cmd_shebang(c);
+                // Only the canonical target that passed the check is opened
+                // (with O_NOFOLLOW | O_NONBLOCK): symlinked scripts such as
+                // Nix profile entries still work while post-check replacement
+                // or a FIFO cannot block or redirect the read.
+                let (status, detail) = key_cmd_shebang(c, &target);
                 r.add(name("key command shebang"), status, detail);
             }
             Err(e) => r.add(name("key command"), Status::Fail, e.to_string()),
@@ -187,26 +189,27 @@ fn ssh_key(p: &Path) -> (Status, String) {
 }
 
 /// T47a: the key command runs with no `PATH`, so a script needs an
-/// absolute interpreter.
-fn key_cmd_shebang(c: &Path) -> (Status, String) {
+/// absolute interpreter. `target` is the canonical path returned by
+/// `keys::check_key_cmd(configured)`.
+fn key_cmd_shebang(configured: &Path, target: &Path) -> (Status, String) {
     let rule = "it runs with no PATH and HOME=/nonexistent, so use an absolute interpreter path, as in the README wrapper ('Keys')";
-    match keys::shebang(c) {
+    match keys::shebang(target) {
         Ok(Shebang::Absolute) => (Status::Ok, "absolute interpreter or binary".into()),
         Ok(Shebang::Env) => (
             Status::Warn,
             format!(
                 "{} uses '#!/usr/bin/env', which searches PATH; {rule}",
-                c.display()
+                configured.display()
             ),
         ),
         Ok(Shebang::Missing) => (
             Status::Warn,
             format!(
                 "{} has no absolute '#!' line and is not a binary; {rule}",
-                c.display()
+                configured.display()
             ),
         ),
-        Err(e) => (Status::Fail, format!("{}: {e}", c.display())),
+        Err(e) => (Status::Fail, format!("{}: {e}", configured.display())),
     }
 }
 

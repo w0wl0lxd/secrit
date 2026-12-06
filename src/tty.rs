@@ -264,19 +264,27 @@ pub fn typed_matches(line: &[u8], expected: &str) -> bool {
 }
 
 /// Ask a `[y/N]` question on `/dev/tty`. With no terminal, refuse with the
-/// Q19 text. The read polls the signal flag, so INT or TERM exits 130.
+/// Q19 text. Input typed ahead is discarded so buffered bytes cannot silently
+/// confirm a destructive action. The read polls the signal flag, so INT or
+/// TERM restores the terminal and exits 130.
 pub fn confirm_yes(question: &str) -> Result<bool, Error> {
     let Ok(tty) = open() else {
         return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
     };
     let io = |e: io::Error| Error::Failed(format!("could not ask on the terminal: {e}"));
+    let _mode = ModeGuard::line_echo(&tty).map_err(io)?;
+    tcflush(&tty, QueueSelector::IFlush).map_err(|e| io(e.into()))?;
     say(&tty, question).map_err(io)?;
     let mut buf = [0u8; 64];
     let mut len = 0;
     match read_line(&tty, &mut buf, &mut len) {
         Ok(LineEnd::Newline | LineEnd::Eof) => Ok(is_yes(&buf[..len])),
-        // A long answer is not "y" or "yes".
-        Err(ReadError::BufferFull | ReadError::LineTooLong) => Ok(false),
+        // A long answer is not "y" or "yes"; discard the rest so it never
+        // reaches the next reader.
+        Err(ReadError::BufferFull | ReadError::LineTooLong) => {
+            let _ = tcflush(&tty, QueueSelector::IFlush);
+            Ok(false)
+        }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
         Err(ReadError::Io(e)) => Err(io(e)),
     }

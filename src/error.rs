@@ -69,7 +69,7 @@ impl Error {
             Error::Refused(_)
             | Error::Name(_)
             | Error::Config(ConfigError::Unsafe { .. })
-            | Error::Tool(ToolError::Unsafe { .. }) => Exit::Refused,
+            | Error::Tool(ToolError::Unsafe { .. } | ToolError::Shim { .. }) => Exit::Refused,
             Error::Interrupted | Error::InitInterrupted | Error::Input(InputError::Interrupted) => {
                 Exit::Interrupted
             }
@@ -96,8 +96,14 @@ mod tests {
             }),
             Error::Tool(ToolError::Unsafe {
                 program: "sops",
+                key: "sops",
                 path: p.clone(),
                 reason: "writable by group or others".into(),
+            }),
+            Error::Tool(ToolError::Shim {
+                program: "sops",
+                key: "sops",
+                path: p.clone(),
             }),
             Error::Backend(BackendError::Lock(LockError::UnsafeDir {
                 path: p.clone(),

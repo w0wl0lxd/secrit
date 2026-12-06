@@ -96,7 +96,7 @@ pub struct SecretServiceBackend {
     location: Location,
     /// The checked bus socket, or why the address was refused.
     bus: Result<PathBuf, String>,
-    runtime_dir: Option<PathBuf>,
+    runtime_dir: lock::RuntimeDir,
     lock_timeout: Duration,
 }
 
@@ -201,11 +201,12 @@ impl SecretServiceBackend {
     /// Take the secrit lock of this store (v0.2 plan 5.3). It serialises
     /// secrit writers only; other programs can still change the items.
     fn lock(&self) -> Result<lock::StoreLock, BackendError> {
-        let dir = self
-            .runtime_dir
-            .as_deref()
-            .ok_or(lock::LockError::NoRuntimeDir)?;
-        Ok(lock::acquire(&self.lock_path(dir), self.lock_timeout)?)
+        let dir = self.runtime_dir.as_path()?;
+        Ok(lock::acquire_in(
+            &self.runtime_dir,
+            &self.lock_path(dir),
+            self.lock_timeout,
+        )?)
     }
 
     /// The lock file of this store under `runtime_dir`. The key is the raw
@@ -368,7 +369,7 @@ fn bus_path(env: &Env) -> Result<PathBuf, String> {
             parse_bus_address(text)
                 .map_err(|reason| format!("DBUS_SESSION_BUS_ADDRESS={}: {reason}", escape(text)))
         }
-        None => paths::runtime_dir(env)
+        None => paths::xdg_runtime_dir(env)
             .map(|d| d.join("bus"))
             .ok_or_else(|| {
                 "DBUS_SESSION_BUS_ADDRESS is not set and XDG_RUNTIME_DIR is not an absolute path"

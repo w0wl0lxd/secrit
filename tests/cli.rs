@@ -357,8 +357,28 @@ fn writes_need_xdg_runtime_dir() {
     let mut cmd = env.cmd();
     cmd.env_remove("XDG_RUNTIME_DIR");
     let out = run_cmd(cmd, ["store", "n"], Some(b"v"));
-    assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("XDG_RUNTIME_DIR"));
+    let fallback_exists = {
+        #[cfg(target_os = "linux")]
+        {
+            let uid = rustix::process::getuid().as_raw();
+            let path = format!("/run/user/{uid}");
+            std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                m.file_type().is_dir()
+                    && std::os::unix::fs::MetadataExt::uid(&m) == uid
+                    && (std::os::unix::fs::MetadataExt::mode(&m) & 0o777) == 0o700
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    };
+    if fallback_exists {
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    } else {
+        assert_eq!(code(&out), 1);
+        assert!(stderr(&out).contains("XDG_RUNTIME_DIR"));
+    }
 }
 
 /// T4: `get` is refused for agents and when there is no terminal.

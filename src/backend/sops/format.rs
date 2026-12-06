@@ -1077,12 +1077,14 @@ pub(super) fn age_only_recipients(meta: &Map<String, Value>) -> Option<Vec<Strin
     Some(out)
 }
 
-/// Human-readable recipient list from `meta`, for write-gate prompts (v0.2
-/// plan 4.2, 6.1.4).
-pub(super) fn recipient_labels(meta: &Map<String, Value>) -> Vec<String> {
-    let mut out = Vec::new();
+/// Extract human-readable recipient identifiers from one metadata map or
+/// `key_groups` entry into `out`.
+fn collect_recipient_labels(obj: &Map<String, Value>, out: &mut Vec<String>) {
     for &k in KEY_TYPES {
-        let Some(Value::Array(arr)) = meta.get(k) else {
+        if k == "key_groups" {
+            continue;
+        }
+        let Some(Value::Array(arr)) = obj.get(k) else {
             continue;
         };
         for item in arr {
@@ -1096,6 +1098,20 @@ pub(super) fn recipient_labels(meta: &Map<String, Value>) -> Vec<String> {
                 .and_then(Value::as_str)
             {
                 out.push(r.to_owned());
+            }
+        }
+    }
+}
+
+/// Human-readable recipient list from `meta`, for write-gate prompts (v0.2
+/// plan 4.2, 6.1.4).
+pub(super) fn recipient_labels(meta: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_recipient_labels(meta, &mut out);
+    if let Some(Value::Array(groups)) = meta.get("key_groups") {
+        for group in groups {
+            if let Some(obj) = group.as_object() {
+                collect_recipient_labels(obj, &mut out);
             }
         }
     }
@@ -2097,5 +2113,38 @@ version                    = 3.13.3\n";
         let a = name("a");
         let reason = validate(&orig, &pruned, &a, Op::Remove).unwrap_err();
         assert!(reason.contains("is not a value"), "{reason}");
+    }
+
+    #[test]
+    fn recipient_labels_reads_key_groups() {
+        let meta: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "key_groups": [
+                {
+                    "age": [
+                        {"recipient": "age1group1", "enc": "x"}
+                    ],
+                    "pgp": [
+                        {"fp": "DEADBEEF", "enc": "y"}
+                    ]
+                },
+                {
+                    "kms": [
+                        {"arn": "arn:aws:kms:us-east-1:123:key/abc", "enc": "z"}
+                    ],
+                    "age": [
+                        {"recipient": "age1group1", "enc": "dup"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            recipient_labels(&meta),
+            vec![
+                "DEADBEEF".to_owned(),
+                "age1group1".to_owned(),
+                "arn:aws:kms:us-east-1:123:key/abc".to_owned(),
+            ]
+        );
     }
 }

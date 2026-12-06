@@ -32,13 +32,16 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, openat, renameat, unlinkat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat, ftruncate, openat, renameat,
+    unlinkat,
+};
 use rustix::io::Errno;
 use serde_json::{Map, Value};
 use zeroize::{Zeroize, Zeroizing};
@@ -53,8 +56,8 @@ use super::runner::{MAX_NEW_FILE_BYTES, Runner};
 use super::{MIN_SOPS, nearest_sops_config};
 use crate::backend::atomic::{self, FileStore};
 use crate::backend::{
-    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, Target, ValueKind,
-    WireSource, WriteReport,
+    Backend, BackendError, Capabilities, DoctorCtx, Location, MAX_RETRIES, PutMode, Target,
+    ValueKind, WireSource, WriteReport,
 };
 use crate::cmd::doctor::git_add_hint;
 use crate::config::{BackendKind, Env, SopsStore};
@@ -84,12 +87,8 @@ pub struct SopsDirBackend {
 }
 
 impl SopsDirBackend {
-    pub fn new(
-        store: &SopsStore,
-        sops: PathBuf,
-        lock_timeout: Duration,
-        env: &Env,
-    ) -> Result<Self, BackendError> {
+    #[must_use]
+    pub fn new(store: &SopsStore, sops: PathBuf, lock_timeout: Duration, env: &Env) -> Self {
         let format = store.resolved_format();
         debug_assert!(format.is_dir());
         let dir = store.file.clone();
@@ -100,7 +99,7 @@ impl SopsDirBackend {
         let keys = KeySources::new(store, env);
         let age_key_file = keys.age_key_file().map(Path::to_path_buf);
         let runner = Runner::new(sops, sops_config, keys, dir.clone());
-        Ok(Self {
+        Self {
             location: Location::Dir(dir.clone()),
             dir,
             format,
@@ -110,7 +109,7 @@ impl SopsDirBackend {
             backup_root: paths::backup_dir(env),
             lock_timeout,
             pending_create_recipients: RefCell::new(None),
-        })
+        }
     }
 
     #[must_use]
@@ -238,16 +237,12 @@ impl SopsDirBackend {
         Ok(dir)
     }
 
-    fn entry_exists(&self, name: &Name) -> Result<bool, BackendError> {
-        let path = self.entry_path(name);
-        match std::fs::symlink_metadata(&path) {
+    fn entry_exists(&self, dir_fd: &OwnedFd, name: &Name) -> Result<bool, BackendError> {
+        let base = format!("{}.{}", name.as_str(), self.ext());
+        match rustix::fs::statat(dir_fd, &base, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(BackendError::Io {
-                step: "stat",
-                path,
-                source: e,
-            }),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(io_err("stat", &self.entry_path(name), e)),
         }
     }
 
@@ -354,6 +349,42 @@ impl SopsDirBackend {
     }
 
     /// Probe the `.sops.yaml` creation rule for `entry_path` by encrypting
+    /// an empty document. Returns `Ok(None)` only when `.sops.yaml` exists
+    /// and sops explicitly reports no matching creation rules; propagates
+    /// unsafe config, parse, and other tool failures.
+    fn try_probe_rule_meta(
+        &self,
+        entry_path: &Path,
+        name: &Name,
+    ) -> Result<Option<Map<String, Value>>, BackendError> {
+        if self.sops_config().is_none() {
+            return Err(BackendError::NoSopsConfig(entry_path.to_path_buf()));
+        }
+        let out = self.runner.encrypt_empty(
+            self.format,
+            entry_path,
+            MAX_NEW_FILE_BYTES,
+            self.target(Some(name)),
+        )?;
+        if !out.status.success() {
+            if String::from_utf8_lossy(&out.stderr).contains("no matching creation rules") {
+                return Ok(None);
+            }
+            return Err(self
+                .runner
+                .failed("encrypt", self.target(Some(name)), &out, &[]));
+        }
+        let doc = self.format.parse(&out.stdout, entry_path)?;
+        if !has_recipients(&doc.meta) {
+            return Err(self.validation(
+                Some(name),
+                "the creation rule produced a file with no recipients",
+            ));
+        }
+        Ok(Some(doc.meta))
+    }
+
+    /// Probe the `.sops.yaml` creation rule for `entry_path` by encrypting
     /// an empty document. Returns the parsed sops metadata from the rule.
     fn probe_rule_meta(
         &self,
@@ -387,7 +418,8 @@ impl SopsDirBackend {
     /// Resolve the explicit age recipients for a `yaml-dir` write (v0.2
     /// plan 6.1.6):
     /// 1. For a plugin identity: the stub's recipient (and any existing
-    ///    file's recipients if replacing). Never reads `.sops.yaml`.
+    ///    file's recipients if replacing), always checked with
+    ///    `plugin.check_recipients`. Never reads `.sops.yaml`.
     /// 2. For a replace with an existing file: the existing file's age
     ///    recipients (checked against `.sops.yaml` if one is configured and
     ///    no plugin identity is used).
@@ -402,6 +434,7 @@ impl SopsDirBackend {
         // Gated / plugin identity store: never read `.sops.yaml` (plan 6.1.6).
         if let Some(plugin) = self.runner.keys().plugin() {
             if let Some(meta) = existing_meta {
+                plugin.check_recipients(meta)?;
                 return age_only_recipients(meta).ok_or_else(|| BackendError::Unsafe {
                     path: self.entry_path(name),
                     reason: "existing yaml-dir file does not use age-only recipients".into(),
@@ -411,6 +444,12 @@ impl SopsDirBackend {
                 path: plugin.stub_path().to_path_buf(),
                 reason: "plugin stub has no '# Recipient:' comment; cannot determine recipients for a new yaml-dir entry".into(),
             })?;
+            let mut synth = Map::new();
+            synth.insert(
+                "age".to_owned(),
+                Value::Array(vec![serde_json::json!({ "recipient": r })]),
+            );
+            plugin.check_recipients(&synth)?;
             return Ok(vec![r]);
         }
 
@@ -421,8 +460,10 @@ impl SopsDirBackend {
                     reason: "yaml-dir files require age-only recipients".into(),
                 })?;
             // If a .sops.yaml rule exists, ensure it has not drifted (T53).
+            // Only fall back when sops reports no matching creation rules;
+            // propagate unsafe config, parse, and other tool failures.
             if self.sops_config().is_some()
-                && let Ok(rule_meta) = self.probe_rule_meta(&self.entry_path(name), name)
+                && let Some(rule_meta) = self.try_probe_rule_meta(&self.entry_path(name), name)?
                 && recipient_fingerprint(&rule_meta) != recipient_fingerprint(meta)
             {
                 return Err(BackendError::Unsafe {
@@ -477,6 +518,7 @@ impl SopsDirBackend {
         name: &Name,
         value: &SecretValue,
         existing_meta: Option<&Map<String, Value>>,
+        runtime_dir: &Path,
     ) -> Result<Vec<u8>, BackendError> {
         let entry_path = self.entry_path(name);
         let rule_meta = self.probe_rule_meta(&entry_path, name)?;
@@ -512,6 +554,7 @@ impl SopsDirBackend {
                 &encrypted,
                 None,
                 &ephemeral,
+                runtime_dir,
                 value,
                 &target,
                 &secrets,
@@ -573,6 +616,7 @@ impl SopsDirBackend {
         name: &Name,
         value: &SecretValue,
         existing_meta: Option<&Map<String, Value>>,
+        runtime_dir: &Path,
     ) -> Result<Vec<u8>, BackendError> {
         let entry_path = self.entry_path(name);
         let expected_recips = self.resolve_yaml_dir_recipients(name, existing_meta)?;
@@ -606,6 +650,7 @@ impl SopsDirBackend {
             &encrypted,
             Some(name),
             &ephemeral,
+            runtime_dir,
             value,
             &target,
             &secrets,
@@ -647,11 +692,12 @@ impl SopsDirBackend {
         encrypted: &[u8],
         name: Option<&Name>,
         ephemeral: &EphemeralAgeKey,
+        runtime_dir: &Path,
         value: &SecretValue,
         target: &Target,
         secrets: &[&[u8]],
     ) -> Result<(), BackendError> {
-        let key_file = EphemeralKeyFile::write(&ephemeral.secret_key, self.runtime_dir.as_deref())?;
+        let key_file = EphemeralKeyFile::write(&ephemeral.secret_key, runtime_dir)?;
         let got = self.runner.decrypt_with_ephemeral_key(
             format,
             encrypted,
@@ -670,8 +716,76 @@ impl SopsDirBackend {
         Ok(())
     }
 
+    /// Build the final ciphertext bytes for `name` (create when
+    /// `existing_meta` is `None`, replace when `Some`).
+    fn build_entry(
+        &self,
+        name: &Name,
+        value: &SecretValue,
+        existing_meta: Option<&Map<String, Value>>,
+        runtime_dir: &Path,
+    ) -> Result<Vec<u8>, BackendError> {
+        match self.format {
+            SopsFormat::Binary => self.build_binary_entry(name, value, existing_meta, runtime_dir),
+            SopsFormat::YamlDir => {
+                self.build_yaml_dir_entry(name, value, existing_meta, runtime_dir)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// One replace attempt under the lock, re-verifying the on-disk snapshot
+    /// right before backup + `renameat` (PLAN 8.1, step 11). Returns
+    /// `Ok(None)` when the entry changed externally and the caller should
+    /// retry.
+    #[allow(clippy::too_many_arguments, reason = "locked replace attempt")]
+    fn replace_attempt(
+        &self,
+        dir_fd: &OwnedFd,
+        store: &FileStore,
+        file: &Path,
+        base: &OsString,
+        name: &Name,
+        value: &SecretValue,
+        runtime_dir: &Path,
+    ) -> Result<Option<WriteReport>, BackendError> {
+        check_dir_fd(dir_fd, &self.dir)?;
+        let snap = store.read_in(dir_fd, true)?;
+        let old_doc = match self.format {
+            SopsFormat::Binary => self.check_binary_doc(&snap.bytes, file)?,
+            SopsFormat::YamlDir => self.check_yaml_dir_doc(name, &snap.bytes, file)?,
+            _ => unreachable!(),
+        };
+        let final_bytes = self.build_entry(name, value, Some(&old_doc.meta), runtime_dir)?;
+        let tmp = NamedTemp::create(
+            dir_fd,
+            &self.dir,
+            base,
+            self.ext(),
+            &final_bytes,
+            snap.mode(),
+        )?;
+        if !store.read_in(dir_fd, true)?.same_as(&snap) {
+            return Ok(None);
+        }
+        testhook::hook("before-rename");
+        if signals::pending() {
+            return Err(BackendError::Interrupted);
+        }
+        let backup = store.backup(&snap.bytes)?;
+        if let Err(e) = renameat(dir_fd, &tmp.name, dir_fd, base) {
+            backup.discard();
+            return Err(io_err("rename the new store file into place", file, e));
+        }
+        tmp.disarm();
+        atomic::sync(dir_fd).map_err(|e| io_err("fsync the store directory", &self.dir, e))?;
+        backup.prune();
+        Ok(Some(WriteReport {
+            backup: Some(backup.path),
+        }))
+    }
+
     /// Put (create or replace) one entry under a per-name lock.
-    #[allow(clippy::too_many_lines, reason = "locked create/replace protocol")]
     fn put_locked(
         &self,
         name: &Name,
@@ -697,51 +811,81 @@ impl SopsDirBackend {
         // Re-check directory under the lock.
         check_dir_fd(&dir_fd, &self.dir)?;
 
-        let existed = self.entry_exists(name)?;
-        if existed && mode == PutMode::CreateOnly {
-            return Err(self.exists_error(name));
-        }
-
-        if existed {
-            let snap = store.read(true)?;
-            let old_doc = match self.format {
-                SopsFormat::Binary => self.check_binary_doc(&snap.bytes, &file)?,
-                SopsFormat::YamlDir => self.check_yaml_dir_doc(name, &snap.bytes, &file)?,
-                _ => unreachable!(),
-            };
-            let final_bytes = match self.format {
-                SopsFormat::Binary => self.build_binary_entry(name, value, Some(&old_doc.meta))?,
-                SopsFormat::YamlDir => {
-                    self.build_yaml_dir_entry(name, value, Some(&old_doc.meta))?
+        match store.read_in(&dir_fd, true) {
+            Ok(_) => {
+                if mode == PutMode::CreateOnly {
+                    return Err(self.exists_error(name));
                 }
-                _ => unreachable!(),
-            };
-            if signals::pending() {
-                return Err(BackendError::Interrupted);
+                for _ in 0..=MAX_RETRIES {
+                    if let Some(report) =
+                        self.replace_attempt(&dir_fd, &store, &file, &base, name, value, runtime)?
+                    {
+                        return Ok(report);
+                    }
+                }
+                Err(BackendError::Changed(file))
             }
-            let backup = store.backup(&snap.bytes)?;
-            if let Err(e) = replace_entry(&dir_fd, &self.dir, &base, self.ext(), &final_bytes) {
-                backup.discard();
-                return Err(e);
+            Err(BackendError::NoStoreFile(_)) => {
+                // Create path: build bytes and materialize with NOREPLACE.
+                let final_bytes = self.build_entry(name, value, None, runtime)?;
+                if signals::pending() {
+                    return Err(BackendError::Interrupted);
+                }
+                create_entry_noreplace(
+                    &dir_fd,
+                    &self.dir,
+                    &base,
+                    self.ext(),
+                    &final_bytes,
+                    &store,
+                )?;
+                Ok(WriteReport::default())
             }
-            atomic::sync(&dir_fd).map_err(|e| io_err("fsync the store directory", &self.dir, e))?;
-            backup.prune();
-            Ok(WriteReport {
-                backup: Some(backup.path),
-            })
-        } else {
-            // Create path: build bytes and materialize with NOREPLACE.
-            let final_bytes = match self.format {
-                SopsFormat::Binary => self.build_binary_entry(name, value, None)?,
-                SopsFormat::YamlDir => self.build_yaml_dir_entry(name, value, None)?,
-                _ => unreachable!(),
-            };
-            if signals::pending() {
-                return Err(BackendError::Interrupted);
-            }
-            create_entry_noreplace(&dir_fd, &self.dir, &base, self.ext(), &final_bytes, &store)?;
-            Ok(WriteReport::default())
+            Err(e) => Err(e),
         }
+    }
+
+    /// One remove attempt under the lock, re-verifying the on-disk snapshot
+    /// right before backup + `unlinkat`. Returns `Ok(None)` when the entry
+    /// changed externally and the caller should retry.
+    fn remove_attempt(
+        &self,
+        dir_fd: &OwnedFd,
+        store: &FileStore,
+        file: &Path,
+        base: &OsString,
+        name: &Name,
+    ) -> Result<Option<WriteReport>, BackendError> {
+        check_dir_fd(dir_fd, &self.dir)?;
+        let snap = store.read_in(dir_fd, true).map_err(|e| match e {
+            BackendError::NoStoreFile(_) => self.missing_error(name),
+            e => e,
+        })?;
+        // T67: verify name binding on yaml-dir before backup/remove.
+        if self.format == SopsFormat::YamlDir {
+            self.check_yaml_dir_doc(name, &snap.bytes, file)?;
+        }
+        let current = store.read_in(dir_fd, true).map_err(|e| match e {
+            BackendError::NoStoreFile(_) => self.missing_error(name),
+            e => e,
+        })?;
+        if !current.same_as(&snap) {
+            return Ok(None);
+        }
+        let backup = store.backup(&snap.bytes)?;
+        if signals::pending() {
+            backup.discard();
+            return Err(BackendError::Interrupted);
+        }
+        if let Err(e) = unlinkat(dir_fd, base, AtFlags::empty()) {
+            backup.discard();
+            return Err(io_err("remove", file, e));
+        }
+        atomic::sync(dir_fd).map_err(|e| io_err("fsync the store directory", &self.dir, e))?;
+        backup.prune();
+        Ok(Some(WriteReport {
+            backup: Some(backup.path),
+        }))
     }
 
     /// Remove one entry under a per-name lock: back up, then `unlinkat`.
@@ -762,29 +906,12 @@ impl SopsDirBackend {
         let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
 
-        check_dir_fd(&dir_fd, &self.dir)?;
-        let snap = store.read(true).map_err(|e| match e {
-            BackendError::NoStoreFile(_) => self.missing_error(name),
-            e => e,
-        })?;
-        // T67: verify name binding on yaml-dir before backup/remove.
-        if self.format == SopsFormat::YamlDir {
-            self.check_yaml_dir_doc(name, &snap.bytes, &file)?;
+        for _ in 0..=MAX_RETRIES {
+            if let Some(report) = self.remove_attempt(&dir_fd, &store, &file, &base, name)? {
+                return Ok(report);
+            }
         }
-        let backup = store.backup(&snap.bytes)?;
-        if signals::pending() {
-            backup.discard();
-            return Err(BackendError::Interrupted);
-        }
-        if let Err(e) = unlinkat(&dir_fd, &base, AtFlags::empty()) {
-            backup.discard();
-            return Err(io_err("remove", &file, e));
-        }
-        atomic::sync(&dir_fd).map_err(|e| io_err("fsync the store directory", &self.dir, e))?;
-        backup.prune();
-        Ok(WriteReport {
-            backup: Some(backup.path),
-        })
+        Err(BackendError::Changed(file))
     }
 }
 
@@ -811,30 +938,36 @@ impl Backend for SopsDirBackend {
     }
 
     fn exists(&self, name: &Name) -> Result<bool, BackendError> {
-        self.open_store_dir()?;
-        self.entry_exists(name)
+        let dir_fd = self.open_store_dir()?;
+        self.entry_exists(&dir_fd, name)
     }
 
     fn check_put(&self, name: &Name, mode: PutMode, kind: ValueKind) -> Result<(), BackendError> {
         self.capabilities().check_value_kind(kind, &self.location)?;
         self.pending_create_recipients.replace(None);
-        self.open_store_dir()?;
+        let dir_fd = self.open_store_dir()?;
         if self.format == SopsFormat::YamlDir {
             Self::check_yaml_dir_name(name)?;
         }
-        let existed = self.entry_exists(name)?;
-        if existed && mode == PutMode::CreateOnly {
-            return Err(self.exists_error(name));
-        }
+        let store = self.file_store(name)?;
         let entry_path = self.entry_path(name);
+        let snap = match store.read_in(&dir_fd, true) {
+            Ok(s) => {
+                if mode == PutMode::CreateOnly {
+                    return Err(self.exists_error(name));
+                }
+                Some(s)
+            }
+            Err(BackendError::NoStoreFile(_)) => None,
+            Err(e) => return Err(e),
+        };
         match self.format {
             SopsFormat::Binary => {
                 // Binary create and replace both validate the creation rule
                 // up front; on create we also record the recipients for the
                 // write-gate prompt (v0.2 plan 4.2, 6.1.4).
                 let rule_meta = self.probe_rule_meta(&entry_path, name)?;
-                if existed {
-                    let snap = self.file_store(name)?.read(true)?;
+                if let Some(snap) = snap {
                     let old_doc = self.check_binary_doc(&snap.bytes, &entry_path)?;
                     if recipient_fingerprint(&rule_meta) != recipient_fingerprint(&old_doc.meta) {
                         return Err(BackendError::Unsafe {
@@ -848,8 +981,7 @@ impl Backend for SopsDirBackend {
                 }
             }
             SopsFormat::YamlDir => {
-                let existing_meta = if existed {
-                    let snap = self.file_store(name)?.read(true)?;
+                let existing_meta = if let Some(snap) = snap {
                     let doc = self.check_yaml_dir_doc(name, &snap.bytes, &entry_path)?;
                     Some(doc.meta)
                 } else {
@@ -868,24 +1000,27 @@ impl Backend for SopsDirBackend {
     }
 
     fn check_remove(&self, name: &Name) -> Result<(), BackendError> {
-        self.open_store_dir()?;
-        if !self.entry_exists(name)? {
-            return Err(self.missing_error(name));
-        }
+        let dir_fd = self.open_store_dir()?;
+        let snap = self
+            .file_store(name)?
+            .read_in(&dir_fd, true)
+            .map_err(|e| match e {
+                BackendError::NoStoreFile(_) => self.missing_error(name),
+                e => e,
+            })?;
         if self.format == SopsFormat::YamlDir {
-            let snap = self.file_store(name)?.read(true)?;
             self.check_yaml_dir_doc(name, &snap.bytes, &self.entry_path(name))?;
         }
         Ok(())
     }
 
     fn get_many(&self, names: &[Name]) -> Result<Vec<(Name, SecretValue)>, BackendError> {
-        self.open_store_dir()?;
+        let dir_fd = self.open_store_dir()?;
         // Read and validate every requested file BEFORE running sops (T67).
         let mut snapshots = Vec::with_capacity(names.len());
         for n in names {
             let store = self.file_store(n)?;
-            let snap = store.read(false).map_err(|e| match e {
+            let snap = store.read_in(&dir_fd, false).map_err(|e| match e {
                 BackendError::NoStoreFile(_) => self.missing_error(n),
                 e => e,
             })?;
@@ -1217,27 +1352,6 @@ fn create_entry_noreplace(
     store.create_new(ext, || Ok(bytes))
 }
 
-/// Replace an existing entry file atomically with `bytes` (0600, fsynced,
-/// then `renameat`).
-fn replace_entry(
-    dir_fd: &OwnedFd,
-    dir_path: &Path,
-    base: &OsString,
-    ext: &str,
-    bytes: &[u8],
-) -> Result<(), BackendError> {
-    let tmp = NamedTemp::create(dir_fd, dir_path, base, ext, bytes)?;
-    renameat(dir_fd, &tmp.name, dir_fd, base).map_err(|e| {
-        io_err(
-            "rename the new store file into place",
-            &dir_path.join(base),
-            e,
-        )
-    })?;
-    tmp.disarm();
-    Ok(())
-}
-
 #[cfg(target_os = "linux")]
 enum TmpfileResult {
     Unsupported,
@@ -1322,7 +1436,8 @@ fn create_via_o_tmpfile(
         .map_err(|e| TmpfileResult::Err(io_err("fsync the store directory", dir_path, e)))
 }
 
-/// A named 0600 temp file in `dir`, unlinked on drop unless disarmed.
+/// A named temp file in `dir` with the requested `mode`, unlinked on drop
+/// unless disarmed.
 struct NamedTemp {
     dir: OwnedFd,
     name: OsString,
@@ -1336,6 +1451,7 @@ impl NamedTemp {
         base: &OsString,
         ext: &str,
         bytes: &[u8],
+        mode: RawMode,
     ) -> Result<Self, BackendError> {
         let dup = dir.try_clone().map_err(|e| BackendError::Io {
             step: "duplicate the directory handle",
@@ -1372,7 +1488,7 @@ impl NamedTemp {
                         source: e,
                     })?;
                     atomic::sync(&f).map_err(|e| io_err("fsync the temp copy", &path, e))?;
-                    fchmod(&f, Mode::from_raw_mode(0o600))
+                    fchmod(&f, Mode::from_raw_mode(mode))
                         .map_err(|e| io_err("chmod the temp copy", &path, e))?;
                     return Ok(guard);
                 }
@@ -1468,9 +1584,9 @@ impl EphemeralAgeKey {
             source: std::io::Error::other("OS randomness failed"),
         })?;
         let pub_bytes = x25519_base(&scalar);
-        let secret_key =
-            Zeroizing::new(bech32_encode("age-secret-key-", &*scalar).to_ascii_uppercase());
-        let recipient = bech32_encode("age", &pub_bytes);
+        let mut secret_key = bech32_encode("age-secret-key-", &*scalar);
+        secret_key.make_ascii_uppercase();
+        let recipient = String::from(&*bech32_encode("age", &pub_bytes));
         Ok(Self {
             secret_key,
             recipient,
@@ -1480,72 +1596,111 @@ impl EphemeralAgeKey {
 
 /// Holds the one-time age secret key in a private 0600 file inside a private
 /// 0700 directory so `sops decrypt` can read it through `SOPS_AGE_KEY_FILE`.
-/// Overwrites and removes the file (and directory) on drop.
+/// Overwrites and truncates through the open file fd, then unlinks through
+/// the directory fd before removing the directory on drop.
 struct EphemeralKeyFile {
-    dir: PathBuf,
-    file: PathBuf,
+    dir_fd: OwnedFd,
+    file_fd: Option<OwnedFd>,
+    dir_path: PathBuf,
+    file_path: PathBuf,
     len: usize,
 }
 
 impl EphemeralKeyFile {
-    fn write(secret_key: &str, runtime_dir: Option<&Path>) -> Result<Self, BackendError> {
-        let base = runtime_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    const KEY_NAME: &'static str = "key.txt";
+
+    fn write(secret_key: &str, runtime_dir: &Path) -> Result<Self, BackendError> {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|_| BackendError::Io {
             step: "create one-time key directory",
-            path: base.clone(),
+            path: runtime_dir.to_path_buf(),
             source: std::io::Error::other("no randomness"),
         })?;
-        let dir = base.join(format!("secrit-otk-{}", lock::hex(&rnd)));
+        let dir_path = runtime_dir.join(format!("secrit-otk-{}", lock::hex(&rnd)));
         std::fs::DirBuilder::new()
             .mode(0o700)
-            .create(&dir)
+            .create(&dir_path)
             .map_err(|e| BackendError::Io {
                 step: "create one-time key directory",
-                path: dir.clone(),
+                path: dir_path.clone(),
                 source: e,
             })?;
-        let file = dir.join("key.txt");
+        let dir_fd = openat(
+            rustix::fs::CWD,
+            &dir_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            let _ = std::fs::remove_dir(&dir_path);
+            io_err("open one-time key directory", &dir_path, e)
+        })?;
+        let st = fstat(&dir_fd).map_err(|e| {
+            let _ = std::fs::remove_dir(&dir_path);
+            io_err("stat one-time key directory", &dir_path, e)
+        })?;
+        if st.st_uid != rustix::process::getuid().as_raw() || st.st_mode & 0o077 != 0 {
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(BackendError::Unsafe {
+                path: dir_path,
+                reason: "one-time key directory must be owned by you with mode 0700".into(),
+            });
+        }
+        let file_path = dir_path.join(Self::KEY_NAME);
         let mut content = Zeroizing::new(Vec::with_capacity(secret_key.len() + 1));
         content.extend_from_slice(secret_key.as_bytes());
         content.push(b'\n');
         let len = content.len();
-        let written = openat(
-            rustix::fs::CWD,
-            &file,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        let fd = openat(
+            &dir_fd,
+            Self::KEY_NAME,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
         )
-        .map_err(|e| io_err("create one-time key file", &file, e))
-        .and_then(|fd| {
-            let mut f = File::from(fd);
-            f.write_all(&content).map_err(|e| BackendError::Io {
+        .map_err(|e| {
+            let _ = std::fs::remove_dir(&dir_path);
+            io_err("create one-time key file", &file_path, e)
+        })?;
+        let mut f = File::from(fd);
+        if let Err(e) = f.write_all(&content) {
+            let zeros = vec![0u8; len];
+            let _ = f.seek(SeekFrom::Start(0));
+            let _ = f.write_all(&zeros);
+            let _ = ftruncate(&f, 0);
+            drop(f);
+            let _ = unlinkat(&dir_fd, Self::KEY_NAME, AtFlags::empty());
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(BackendError::Io {
                 step: "write one-time key file",
-                path: file.clone(),
+                path: file_path,
                 source: e,
-            })
-        });
-        if let Err(e) = written {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+            });
         }
-        Ok(Self { dir, file, len })
+        Ok(Self {
+            dir_fd,
+            file_fd: Some(OwnedFd::from(f)),
+            dir_path,
+            file_path,
+            len,
+        })
     }
 
     fn path(&self) -> &Path {
-        &self.file
+        &self.file_path
     }
 }
 
 impl Drop for EphemeralKeyFile {
     fn drop(&mut self) {
-        // Best-effort overwrite before unlink.
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(&self.file) {
+        if let Some(fd) = self.file_fd.take() {
+            let mut f = File::from(fd);
             let zeros = vec![0u8; self.len];
+            let _ = f.seek(SeekFrom::Start(0));
             let _ = f.write_all(&zeros);
+            let _ = ftruncate(&f, 0);
         }
-        let _ = std::fs::remove_file(&self.file);
-        let _ = std::fs::remove_dir(&self.dir);
+        let _ = unlinkat(&self.dir_fd, Self::KEY_NAME, AtFlags::empty());
+        let _ = std::fs::remove_dir(&self.dir_path);
     }
 }
 
@@ -1869,9 +2024,9 @@ impl Fe {
 #[allow(clippy::many_single_char_names)]
 fn x25519_base(secret: &[u8; 32]) -> [u8; 32] {
     let mut k = *secret;
-    k[0] &= 248;
-    k[31] &= 127;
-    k[31] |= 64;
+    k[0] &= 0xf8;
+    k[31] &= 0x7f;
+    k[31] |= 0x40;
 
     let x_1 = Fe([9, 0, 0, 0, 0]);
     let mut x_2 = Fe::ONE;
@@ -1909,14 +2064,16 @@ fn x25519_base(secret: &[u8; 32]) -> [u8; 32] {
 }
 
 /// BIP 173 lower-case Bech32 encoding (used for `age1...` and
-/// `AGE-SECRET-KEY-1...`).
+/// `AGE-SECRET-KEY-1...`). Intermediate buffers and the returned string are
+/// zeroized on drop so encoding a secret key leaves no plaintext copies on
+/// the heap.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "masked to 5 bits (< 32) before cast to u8"
 )]
-fn bech32_encode(hrp: &str, data: &[u8]) -> String {
+fn bech32_encode(hrp: &str, data: &[u8]) -> Zeroizing<String> {
     const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    let mut five_bit = Vec::with_capacity((data.len() * 8).div_ceil(5) + 6);
+    let mut five_bit = Zeroizing::new(Vec::with_capacity((data.len() * 8).div_ceil(5) + 6));
     let mut acc: u32 = 0;
     let mut bits: u32 = 0;
     for &b in data {
@@ -1930,7 +2087,7 @@ fn bech32_encode(hrp: &str, data: &[u8]) -> String {
     if bits > 0 {
         five_bit.push(((acc << (5 - bits)) & 31) as u8);
     }
-    let mut chk_input = Vec::with_capacity(hrp.len() * 2 + 1 + five_bit.len() + 6);
+    let mut chk_input = Zeroizing::new(Vec::with_capacity(hrp.len() * 2 + 1 + five_bit.len() + 6));
     for b in hrp.bytes() {
         chk_input.push(b >> 5);
     }
@@ -1941,10 +2098,10 @@ fn bech32_encode(hrp: &str, data: &[u8]) -> String {
     chk_input.extend_from_slice(&five_bit);
     chk_input.extend_from_slice(&[0u8; 6]);
     let polymod = bech32_polymod(&chk_input) ^ 1;
-    let mut out = String::with_capacity(hrp.len() + 1 + five_bit.len() + 6);
+    let mut out = Zeroizing::new(String::with_capacity(hrp.len() + 1 + five_bit.len() + 6));
     out.push_str(hrp);
     out.push('1');
-    for v in five_bit {
+    for &v in five_bit.iter() {
         out.push(char::from(CHARSET[usize::from(v)]));
     }
     for i in 0..6 {
@@ -1995,10 +2152,11 @@ mod tests {
         assert_eq!(x25519_base(&alice_priv), want_pub);
         // Verified against `age-keygen -y` in the S9 lab.
         assert_eq!(
-            bech32_encode("age", &want_pub),
+            bech32_encode("age", &want_pub).as_str(),
             "age1s5s0qzvfxzn4gayt0hwtg0hhtgxm7wsdycup4a8t5j5ca25mfe4qt4hs7q"
         );
-        let sk = bech32_encode("age-secret-key-", &alice_priv).to_ascii_uppercase();
+        let mut sk = bech32_encode("age-secret-key-", &alice_priv);
+        sk.make_ascii_uppercase();
         assert!(sk.starts_with("AGE-SECRET-KEY-1"));
         // Decode round-trip via keys::bech32_decode.
         let (hrp, decoded) = super::super::keys::bech32_decode(&sk.to_ascii_lowercase()).unwrap();

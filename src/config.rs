@@ -714,54 +714,7 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
         expand(&v, home, &key(k))
     };
     match s.backend {
-        BackendKind::Sops => {
-            refuse(s.collection.is_some(), "collection")?;
-            refuse(s.unlock.is_some(), "unlock")?;
-            refuse(s.prefix.is_some(), "prefix")?;
-            refuse(s.gnupg_home.is_some(), "gnupg_home")?;
-            refuse(s.value.is_some(), "value")?;
-            refuse(s.pinentry.is_some(), "pinentry")?;
-            let is_dir = s.format.is_some_and(SopsFormat::is_dir);
-            let keys = parse_keys(&s, home, &key)?;
-            let location = if is_dir {
-                if s.file.is_some() {
-                    return Err(ConfigError::FormatLocation {
-                        key: key("file"),
-                        reason: "binary and yaml-dir stores use 'dir', not 'file'",
-                    });
-                }
-                let raw_dir = s.dir.ok_or_else(|| ConfigError::FormatLocation {
-                    key: key("dir"),
-                    reason: "binary and yaml-dir stores require 'dir'",
-                })?;
-                expand(&raw_dir, home, &key("dir"))?
-            } else {
-                if s.dir.is_some() {
-                    return Err(ConfigError::FormatLocation {
-                        key: key("dir"),
-                        reason: "single-file sops stores use 'file', not 'dir' (use format = \"binary\" or \"yaml-dir\" for a directory store)",
-                    });
-                }
-                required(s.file, "file")?
-            };
-            // v0.2 plan 6.1.4: binary format has no name binding, so a
-            // gated (plugin identity) store refuses format = "binary".
-            if s.format == Some(SopsFormat::Binary)
-                && matches!(keys.identity, Some(Identity::Plugin { .. }))
-            {
-                return Err(ConfigError::FormatLocation {
-                    key: key("format"),
-                    reason: "format = \"binary\" has no name binding and cannot be used with a plugin identity; use format = \"yaml-dir\"",
-                });
-            }
-            Ok(BackendConfig::Sops(SopsStore {
-                file: location,
-                format: s.format,
-                sops_config: path(s.sops_config, "sops_config")?,
-                age_key_file: path(s.age_key_file, "age_key_file")?,
-                keys,
-            }))
-        }
+        BackendKind::Sops => parse_sops_store(s, home, &key, &refuse, &path, &required),
         BackendKind::Pass => {
             refuse(s.collection.is_some(), "collection")?;
             refuse(s.unlock.is_some(), "unlock")?;
@@ -826,6 +779,62 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
             }))
         }
     }
+}
+
+fn parse_sops_store(
+    s: RawStore,
+    home: &Path,
+    key: &dyn Fn(&str) -> String,
+    refuse: &dyn Fn(bool, &str) -> Result<(), ConfigError>,
+    path: &dyn Fn(Option<String>, &str) -> Result<Option<PathBuf>, ConfigError>,
+    required: &dyn Fn(Option<String>, &str) -> Result<PathBuf, ConfigError>,
+) -> Result<BackendConfig, ConfigError> {
+    refuse(s.collection.is_some(), "collection")?;
+    refuse(s.unlock.is_some(), "unlock")?;
+    refuse(s.prefix.is_some(), "prefix")?;
+    refuse(s.gnupg_home.is_some(), "gnupg_home")?;
+    refuse(s.value.is_some(), "value")?;
+    refuse(s.pinentry.is_some(), "pinentry")?;
+    let is_dir = s.format.is_some_and(SopsFormat::is_dir);
+    let keys = parse_keys(&s, home, key)?;
+    let location = if is_dir {
+        if s.file.is_some() {
+            return Err(ConfigError::FormatLocation {
+                key: key("file"),
+                reason: "binary and yaml-dir stores use 'dir', not 'file'",
+            });
+        }
+        let raw_dir = s.dir.ok_or_else(|| ConfigError::FormatLocation {
+            key: key("dir"),
+            reason: "binary and yaml-dir stores require 'dir'",
+        })?;
+        expand(&raw_dir, home, &key("dir"))?
+    } else {
+        if s.dir.is_some() {
+            return Err(ConfigError::FormatLocation {
+                key: key("dir"),
+                reason: "single-file sops stores use 'file', not 'dir' (use format = \"binary\" or \"yaml-dir\" for a directory store)",
+            });
+        }
+        required(s.file, "file")?
+    };
+    // v0.2 plan 6.1.4: binary format has no name binding, so a
+    // gated (plugin identity) store refuses format = "binary".
+    if s.format == Some(SopsFormat::Binary)
+        && matches!(keys.identity, Some(Identity::Plugin { .. }))
+    {
+        return Err(ConfigError::FormatLocation {
+            key: key("format"),
+            reason: "format = \"binary\" has no name binding and cannot be used with a plugin identity; use format = \"yaml-dir\"",
+        });
+    }
+    Ok(BackendConfig::Sops(SopsStore {
+        file: location,
+        format: s.format,
+        sops_config: path(s.sops_config, "sops_config")?,
+        age_key_file: path(s.age_key_file, "age_key_file")?,
+        keys,
+    }))
 }
 
 /// The prefix as `a/b`, without a trailing `/`; `None` when it is empty.

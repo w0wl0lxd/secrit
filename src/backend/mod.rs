@@ -204,7 +204,7 @@ pub fn open_with(
             let path = tool(tools::SOPS, &config.tools.sops)?;
             if sops.is_dir() {
                 Ok(Box::new(
-                    SopsDirBackend::new(sops, path, config.lock_timeout, env)?
+                    SopsDirBackend::new(sops, path, config.lock_timeout, env)
                         .with_store_name(&store.name),
                 ))
             } else {

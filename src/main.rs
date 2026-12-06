@@ -101,6 +101,15 @@ fn run_command(
     cmd::run::run(&load()?, &plan)
 }
 
+fn run_named(
+    raw: &str,
+    ctx_for: impl FnOnce(&Name) -> Result<Ctx, Error>,
+    run: impl FnOnce(&Ctx, &Name) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let name = parse_name(raw)?;
+    run(&ctx_for(&name)?, &name)
+}
+
 fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
     let Cli {
         config,
@@ -121,7 +130,47 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
         ctx.check_name(name)?;
         Ok(ctx)
     };
-    let done = match command {
+    if let Command::Run {
+        file,
+        env,
+        pristine,
+        no_mask,
+        command,
+    } = command
+    {
+        return run_command(
+            cmd::run::RunArgs {
+                file,
+                env,
+                pristine,
+                no_mask,
+                command,
+            },
+            ctx,
+        );
+    }
+    dispatch_simple(
+        command,
+        config.as_deref(),
+        store.as_deref(),
+        quiet,
+        hardened,
+        ctx,
+        ctx_for,
+    )
+    .map(|()| Ended::Code(0))
+}
+
+fn dispatch_simple(
+    command: Command,
+    config: Option<&std::path::Path>,
+    store: Option<&str>,
+    quiet: bool,
+    hardened: harden::HardenReport,
+    ctx: impl FnOnce() -> Result<Ctx, Error>,
+    ctx_for: impl FnOnce(&Name) -> Result<Ctx, Error>,
+) -> Result<(), Error> {
+    match command {
         Command::Store {
             name,
             replace,
@@ -143,14 +192,10 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
             ctx_for,
         ),
         Command::Get { name, stdout } => {
-            let name = parse_name(&name)?;
-            cmd::get::run(&ctx_for(&name)?, &name, stdout)
+            run_named(&name, ctx_for, |c, n| cmd::get::run(c, n, stdout))
         }
         Command::Ls { json } => cmd::ls::run(&ctx()?, json),
-        Command::Rm { name, yes } => {
-            let name = parse_name(&name)?;
-            cmd::rm::run(&ctx_for(&name)?, &name, yes)
-        }
+        Command::Rm { name, yes } => run_named(&name, ctx_for, |c, n| cmd::rm::run(c, n, yes)),
         Command::Init {
             backend,
             pass_dir,
@@ -162,8 +207,8 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
             write_sops_config,
             dry_run,
         } => cmd::init::run(
-            config.as_deref(),
-            store.as_deref(),
+            config,
+            store,
             quiet,
             &cmd::init::InitArgs {
                 backend: backend.map(backend_kind),
@@ -177,37 +222,18 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
                 dry_run,
             },
         ),
-        Command::Doctor { json } => {
-            cmd::doctor::run(config.as_deref(), store.as_deref(), json, quiet, hardened)
-        }
+        Command::Doctor { json } => cmd::doctor::run(config, store, json, quiet, hardened),
         Command::Wire {
             name,
             owner,
             format,
-        } => {
-            let name = parse_name(&name)?;
-            cmd::wire::run(&ctx_for(&name)?, &name, owner.as_deref(), format)
-        }
-        Command::Run {
-            file,
-            env,
-            pristine,
-            no_mask,
-            command,
-        } => {
-            let args = cmd::run::RunArgs {
-                file,
-                env,
-                pristine,
-                no_mask,
-                command,
-            };
-            return run_command(args, ctx);
-        }
+        } => run_named(&name, ctx_for, |c, n| {
+            cmd::wire::run(c, n, owner.as_deref(), format)
+        }),
         Command::Completions { shell } => {
             completions(shell);
             Ok(())
         }
-    };
-    done.map(|()| Ended::Code(0))
+        Command::Run { .. } => unreachable!("handled in dispatch"),
+    }
 }

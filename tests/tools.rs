@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::fixture::Fixture;
 use common::fixture_pass::PassFixture;
 use common::{TestEnv, code, run_cmd, stderr};
 use serde_json::Value;

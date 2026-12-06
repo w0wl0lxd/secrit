@@ -38,9 +38,16 @@ pub fn nix_store_owner_ok(target: &Path, uid: u32, mode: u32, overflow: u32) -> 
 }
 
 /// Whether `target` is a trusted Nix store entry (see [`nix_store_owner_ok`]).
+/// Symlinks on Linux always report mode `0777`, so a symlink under
+/// `/nix/store/` (whose parent directory is already checked read-only) is
+/// trusted when owned by root or `overflow_uid()`.
 #[must_use]
 pub fn in_nix_store(target: &Path, meta: &Metadata) -> bool {
-    nix_store_owner_ok(target, meta.uid(), meta.mode(), overflow_uid())
+    let overflow = overflow_uid();
+    if meta.file_type().is_symlink() {
+        return target.starts_with("/nix/store/") && (meta.uid() == 0 || meta.uid() == overflow);
+    }
+    nix_store_owner_ok(target, meta.uid(), meta.mode(), overflow)
 }
 
 /// Whether the owner of `target` is this user, root, or the Nix store.
@@ -60,9 +67,26 @@ pub enum TrustError {
 
 const STICKY: u32 = 0o1000;
 
+/// Whether `dir` is `/`, `/nix`, or `/nix/store` with host-root ownership
+/// (uid 0, or the Linux user-namespace `overflow_uid()` inside a Nix build
+/// sandbox) and safe permissions (sticky on `/nix/store`, non-writable by
+/// group/others on `/` and `/nix`).
+fn nix_sandbox_ancestor_ok(dir: &Path, uid: u32, mode: u32, overflow: u32) -> bool {
+    if uid != 0 && uid != overflow {
+        return false;
+    }
+    if dir == Path::new("/nix/store") {
+        return mode & 0o002 == 0 && (mode & 0o022 == 0 || mode & STICKY != 0);
+    }
+    (dir == Path::new("/") || dir == Path::new("/nix")) && mode & 0o022 == 0
+}
+
 /// Check that a directory's metadata is owned by this user, root, or the Nix
 /// store, and is not writable by group or others (unless sticky).
 fn check_dir_meta(dir: &Path, meta: &Metadata) -> Result<(), TrustError> {
+    if nix_sandbox_ancestor_ok(dir, meta.uid(), meta.mode(), overflow_uid()) {
+        return Ok(());
+    }
     if !owner_ok(dir, meta) {
         return Err(TrustError::Unsafe("its directory is owned by another user"));
     }

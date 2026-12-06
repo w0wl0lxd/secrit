@@ -19,11 +19,11 @@ use std::ffi::CStr;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, statat, unlinkat};
 use rustix::io::Errno;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -165,11 +165,11 @@ impl PassBackend {
     }
 
     fn check_root(&self) -> Result<(), BackendError> {
-        match std::fs::metadata(&self.root) {
-            Ok(m) if m.is_dir() => Ok(()),
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(m) if m.file_type().is_dir() => Ok(()),
             Ok(_) => Err(BackendError::Unsafe {
                 path: self.root.clone(),
-                reason: "the store directory is not a directory".into(),
+                reason: "the store directory is a symlink or not a directory".into(),
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(BackendError::NoStoreDir(self.root.clone()))
@@ -347,23 +347,31 @@ impl PassBackend {
         Ok(bytes)
     }
 
-    /// `mkdir -p` with mode 0700 for the directory of a new entry, inside
-    /// a store directory that exists.
+    /// `mkdir -p` with mode 0700 for the directory of a new entry, walking
+    /// each component relative to `self.root` with `O_NOFOLLOW` so an
+    /// intermediate symlink inside the prefix cannot redirect creation.
     fn make_entry_dir(&self, name: &Name) -> Result<(), BackendError> {
         let dir = self.entry_dir(name);
-        if dir.is_dir() {
-            return Ok(());
-        }
+        let rel = dir
+            .strip_prefix(&self.root)
+            .map_err(|_| BackendError::Unsafe {
+                path: dir.clone(),
+                reason: "the entry directory is outside the store directory".into(),
+            })?;
         let _critical = signals::Critical::enter();
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|e| BackendError::Io {
-                step: "create the directory",
-                path: dir,
-                source: e,
-            })
+        let mut cur_fd = open_dir(&self.root)?;
+        let mut cur_path = self.root.clone();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(BackendError::Unsafe {
+                    path: dir,
+                    reason: "the prefix holds an unexpected path component".into(),
+                });
+            };
+            cur_path.push(seg);
+            cur_fd = open_or_create_subdir(&cur_fd, seg, &cur_path)?;
+        }
+        Ok(())
     }
 
     /// Whether `get` lets gpg-agent start a pinentry: only when the store
@@ -510,26 +518,24 @@ impl Backend for PassBackend {
         let mut plaintext = Zeroizing::new(Vec::with_capacity(bytes.len() + 1));
         plaintext.extend_from_slice(bytes);
         plaintext.push(b'\n');
-        let exists = self.entry_exists(name)?;
-        if exists && mode == PutMode::CreateOnly {
-            return Err(BackendError::Exists {
+        self.make_entry_dir(name)?;
+        let store = self.file_store(name)?;
+        let edit = PassEdit {
+            backend: self,
+            name,
+            plaintext: &plaintext,
+            value: bytes,
+            recipients: &recipients,
+        };
+        store.write_or_create(
+            mode == PutMode::CreateOnly,
+            &edit,
+            || BackendError::Exists {
                 name: name.clone(),
                 location: self.location.clone(),
-            });
-        }
-        let store = self.file_store(name)?;
-        if exists {
-            return store.write(&PassEdit {
-                backend: self,
-                name,
-                plaintext: &plaintext,
-                value: bytes,
-                recipients: &recipients,
-            });
-        }
-        self.make_entry_dir(name)?;
-        store.create_new(EXT, || self.encrypt(name, &plaintext, bytes, &recipients))?;
-        Ok(WriteReport::default())
+            },
+            || self.encrypt(name, &plaintext, bytes, &recipients),
+        )
     }
 
     fn remove(&self, name: &Name) -> Result<WriteReport, BackendError> {
@@ -711,6 +717,34 @@ fn open_dir(path: &Path) -> Result<OwnedFd, BackendError> {
         },
         e => io_err("open the store directory", path, e),
     })
+}
+
+/// Open one directory component under `parent` without following symlinks,
+/// creating it with mode 0700 if it does not exist yet.
+fn open_or_create_subdir(
+    parent: &OwnedFd,
+    seg: &std::ffi::OsStr,
+    path: &Path,
+) -> Result<OwnedFd, BackendError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let map_open_err = |e: Errno| match e {
+        Errno::LOOP | Errno::NOTDIR => BackendError::Unsafe {
+            path: path.to_path_buf(),
+            reason: "the store directory is a symlink or not a directory".into(),
+        },
+        e => io_err("open the store directory", path, e),
+    };
+    match openat(parent, seg, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(Errno::NOENT) => {
+            match mkdirat(parent, seg, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(io_err("create the directory", path, e)),
+            }
+            openat(parent, seg, flags, Mode::empty()).map_err(map_open_err)
+        }
+        Err(e) => Err(map_open_err(e)),
+    }
 }
 
 /// Collect the entry names under `dir` (at `path`), with `prefix` before

@@ -408,8 +408,8 @@ fn trust_error(path: &Path, step: &'static str, e: TrustError) -> BackendError {
 
 /// The rules for `age_key_cmd` (v0.2 plan 6.2, T47): an absolute path with
 /// no character that sops's shlex split would change, to an executable that
-/// passes the trust rule.
-pub fn check_key_cmd(cmd: &Path) -> Result<(), BackendError> {
+/// passes the trust rule. Returns the canonical target path.
+pub fn check_key_cmd(cmd: &Path) -> Result<PathBuf, BackendError> {
     let text = cmd.as_os_str().as_encoded_bytes();
     if !cmd.is_absolute() {
         return Err(unsafe_(cmd, "age_key_cmd must be an absolute path".into()));
@@ -423,9 +423,7 @@ pub fn check_key_cmd(cmd: &Path) -> Result<(), BackendError> {
             "the path holds a space, tab, quote, backslash or '#', which sops would split; move the key command to a path without them".into(),
         ));
     }
-    trust::check_executable(cmd)
-        .map(|_| ())
-        .map_err(|e| trust_error(cmd, "check the key command", e))
+    trust::check_executable(cmd).map_err(|e| trust_error(cmd, "check the key command", e))
 }
 
 /// The rules for an age plugin directory (v0.2 plan 6.2, T48): the
@@ -590,8 +588,24 @@ pub enum Shebang {
 
 /// Read the start of the key command at `path` (doctor, T47a).
 pub fn shebang(path: &Path) -> std::io::Result<Shebang> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut buf = [0u8; 256];
-    let mut f = std::fs::File::open(path)?;
     let n = f.read(&mut buf)?;
     Ok(classify_shebang(&buf[..n]))
 }
@@ -1412,6 +1426,21 @@ mod tests {
         }
         let e = check_key_cmd(Path::new("/nonexistent/cmd")).unwrap_err();
         assert!(matches!(e, BackendError::Io { .. }), "{e}");
+    }
+
+    #[test]
+    fn symlinked_key_command_resolves_target_for_shebang() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = d.path().join("real-cmd");
+        std::fs::write(&real, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = d.path().join("link-cmd");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let target = check_key_cmd(&link).unwrap();
+        assert_eq!(target, std::fs::canonicalize(&real).unwrap());
+        assert_eq!(shebang(&target).unwrap(), Shebang::Absolute);
     }
 
     #[test]

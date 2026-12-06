@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::format::SopsFormat;
@@ -503,7 +504,24 @@ impl Runner {
         self.touch(step, &target)?;
         let out = self.run(cmd, Some(bytes), MAX_VALUE_BYTES, step, target.clone())?;
         if !out.status.success() {
-            return Err(self.failed(step, target, &out, secrets));
+            let mut all_secrets: Vec<&[u8]> = Vec::with_capacity(secrets.len() + 2);
+            all_secrets.extend_from_slice(secrets);
+            let json_stdout = if out.stdout.is_empty() {
+                None
+            } else {
+                all_secrets.push(&out.stdout);
+                std::str::from_utf8(&out.stdout).ok().and_then(|s| {
+                    let cap = s.len().saturating_mul(6).saturating_add(2);
+                    let mut buf = Zeroizing::new(Vec::with_capacity(cap));
+                    serde_json::to_writer(&mut *buf, s).ok().map(|()| buf)
+                })
+            };
+            if let Some(json) = &json_stdout
+                && json.len() >= 2
+            {
+                all_secrets.push(&json[1..json.len() - 1]);
+            }
+            return Err(self.failed(step, target, &out, &all_secrets));
         }
         let mut stdout = out.stdout;
         Ok(SecretValue::new(std::mem::take(&mut *stdout)))
@@ -633,14 +651,71 @@ const MIN_LINE_NEEDLE: usize = 4;
 /// The most child stderr lines an error shows.
 const MAX_STDERR_LINES: usize = 20;
 
+/// Go's `encoding/json` escapes `<`, `>`, `&`, U+2028, and U+2029 as
+/// `\u003c`, `\u003e`, `\u0026`, `\u2028`, and `\u2029` by default; return
+/// that escaped form when `s` holds any of them so redacted stderr also drops
+/// Go JSON-encoded secrets.
+fn go_html_escaped(s: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    const LINE_SEP: [u8; 3] = [0xe2, 0x80, 0xa8];
+    const PARA_SEP: [u8; 3] = [0xe2, 0x80, 0xa9];
+    let has_special = s.iter().any(|b| matches!(b, b'<' | b'>' | b'&'))
+        || s.windows(3).any(|w| w == LINE_SEP || w == PARA_SEP);
+    if !has_special {
+        return None;
+    }
+    let cap = s.len().saturating_mul(6);
+    let mut out = Zeroizing::new(Vec::with_capacity(cap));
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'<' => {
+                out.extend_from_slice(br"\u003c");
+                i += 1;
+            }
+            b'>' => {
+                out.extend_from_slice(br"\u003e");
+                i += 1;
+            }
+            b'&' => {
+                out.extend_from_slice(br"\u0026");
+                i += 1;
+            }
+            0xe2 if s[i..].starts_with(&LINE_SEP) => {
+                out.extend_from_slice(br"\u2028");
+                i += 3;
+            }
+            0xe2 if s[i..].starts_with(&PARA_SEP) => {
+                out.extend_from_slice(br"\u2029");
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Child stderr for an error message. A line that holds a secret, its JSON
 /// form or one of its lines is dropped whole: an inline mark would show
 /// where a short value sits in otherwise fixed text (SEC-15). The rest is
 /// escaped and cut to [`MAX_STDERR_LINES`] lines; a note says how many more
 /// there were.
 pub fn redact(stderr: &[u8], secrets: &[&[u8]]) -> String {
-    let mut needles: Vec<&[u8]> = Vec::new();
+    let mut extra: Vec<Zeroizing<Vec<u8>>> = Vec::new();
     for s in secrets.iter().filter(|s| !s.is_empty()) {
+        if let Some(escaped) = go_html_escaped(s) {
+            extra.push(escaped);
+        }
+    }
+    let mut needles: Vec<&[u8]> = Vec::new();
+    for s in secrets
+        .iter()
+        .copied()
+        .chain(extra.iter().map(|v| &v[..]))
+        .filter(|s| !s.is_empty())
+    {
         needles.push(s);
         needles.extend(
             s.split(|b| *b == b'\n')
@@ -648,7 +723,7 @@ pub fn redact(stderr: &[u8], secrets: &[&[u8]]) -> String {
                 .filter(|l| l.len() >= MIN_LINE_NEEDLE && l.len() < s.len()),
         );
     }
-    let contains = |hay: &[u8], n: &[u8]| hay.windows(n.len()).any(|w| w == n);
+    let contains = |hay: &[u8], n: &[u8]| hay.windows(n.len()).any(|w| bool::from(w.ct_eq(n)));
     let mut hidden = 0usize;
     let mut cut = 0usize;
     let mut shown: Vec<String> = Vec::new();
@@ -732,6 +807,34 @@ mod tests {
             .flat_map(|i| format!("line {i}\n").into_bytes())
             .collect();
         assert!(!redact(&exact, &[]).contains("more line(s)"));
+    }
+
+    #[test]
+    fn redact_drops_go_html_escaped_secrets() {
+        let out = redact(
+            b"go json: \"a\\u003cb\\u003ec\\u0026d\"\nkeep this line\n",
+            &[b"a<b>c&d"],
+        );
+        assert!(!out.contains("go json"), "{out}");
+        assert!(!out.contains("\\u003c"), "{out}");
+        assert!(out.contains("keep this line"), "{out}");
+        assert!(out.contains("1 line(s) not shown"), "{out}");
+
+        // Multiline JSON-escaped secret with HTML characters.
+        let out = redact(b"line: x\\u003cy\\nz\\u0026w\nplain\n", &[br"x<y\nz&w"]);
+        assert!(!out.contains("\\u003c"), "{out}");
+        assert!(out.contains("plain"), "{out}");
+        assert!(out.contains("1 line(s) not shown"), "{out}");
+
+        // Go also escapes U+2028 and U+2029 in JSON strings.
+        let out = redact(
+            b"sep: a\\u2028b\\u2029c\nplain\n",
+            &["a\u{2028}b\u{2029}c".as_bytes()],
+        );
+        assert!(!out.contains("\\u2028"), "{out}");
+        assert!(!out.contains("\\u2029"), "{out}");
+        assert!(out.contains("plain"), "{out}");
+        assert!(out.contains("1 line(s) not shown"), "{out}");
     }
 
     #[test]

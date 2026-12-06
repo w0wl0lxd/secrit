@@ -437,6 +437,7 @@ fn unescape(value: &str) -> Result<PathBuf, String> {
 struct SocketFacts {
     is_socket: bool,
     socket_uid: u32,
+    dir_is_dir: bool,
     dir_uid: u32,
     dir_mode: u32,
     me: u32,
@@ -451,6 +452,9 @@ fn judge_socket(f: SocketFacts) -> Result<(), &'static str> {
     }
     if f.socket_uid != f.me {
         return Err("the socket is owned by another user");
+    }
+    if !f.dir_is_dir {
+        return Err("its directory is a symlink or not a directory");
     }
     if f.dir_uid != f.me && f.dir_uid != 0 {
         return Err("its directory is owned by another user");
@@ -469,13 +473,15 @@ fn check_socket(path: &Path) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{shown} has no directory"))?;
-    let dmeta = std::fs::metadata(dir).map_err(|e| format!("{shown}: {e}"))?;
+    let dmeta = std::fs::symlink_metadata(dir).map_err(|e| format!("{shown}: {e}"))?;
+    let me = rustix::process::getuid().as_raw();
     judge_socket(SocketFacts {
         is_socket: meta.file_type().is_socket(),
         socket_uid: meta.uid(),
+        dir_is_dir: dmeta.file_type().is_dir(),
         dir_uid: dmeta.uid(),
         dir_mode: dmeta.mode(),
-        me: rustix::process::getuid().as_raw(),
+        me,
     })
     .map_err(|reason| format!("{shown}: {reason}"))
 }
@@ -1089,12 +1095,13 @@ mod tests {
     }
 
     /// T31: a socket of another owner, a socket in a shared or sticky
-    /// directory, and a symlink are refused.
+    /// directory, and a symlink (or a symlinked parent directory) are refused.
     #[test]
     fn the_socket_rule() {
         let good = SocketFacts {
             is_socket: true,
             socket_uid: 1000,
+            dir_is_dir: true,
             dir_uid: 1000,
             dir_mode: 0o40700,
             me: 1000,
@@ -1118,6 +1125,10 @@ mod tests {
                 ..good
             },
             SocketFacts {
+                dir_is_dir: false,
+                ..good
+            },
+            SocketFacts {
                 dir_uid: 1001,
                 ..good
             },
@@ -1135,7 +1146,8 @@ mod tests {
     }
 
     /// The same rule on real files: a socket in a private directory passes;
-    /// in a sticky world-writable directory, or as a symlink, it fails.
+    /// in a sticky world-writable directory, as a symlink, or behind a
+    /// symlinked parent directory, it fails.
     #[test]
     fn the_socket_rule_on_disk() {
         use std::os::unix::fs::PermissionsExt;
@@ -1147,6 +1159,13 @@ mod tests {
         let link = d.path().join("link");
         std::os::unix::fs::symlink(&sock, &link).unwrap();
         assert!(check_socket(&link).unwrap_err().contains("not a socket"));
+        let dir_link = d.path().join("dir-link");
+        std::os::unix::fs::symlink(d.path(), &dir_link).unwrap();
+        assert!(
+            check_socket(&dir_link.join("bus"))
+                .unwrap_err()
+                .contains("symlink")
+        );
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
         assert!(
             check_socket(&sock)

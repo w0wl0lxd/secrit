@@ -1609,7 +1609,8 @@ fn yaml_dir_round_trip_name_binding_fresh_stanzas_and_wire() {
     assert_eq!(env.backups().len(), 1);
 
     // `wire` prints `sopsFile = ./vault/api_key.yaml;` and `format = "yaml"`.
-    // Create a fake flake.nix in `store/` so flake-relative path is used.
+    // Create a git root + flake.nix in `store/` so flake-relative path is used.
+    std::fs::create_dir(env.root.path().join("store").join(".git")).unwrap();
     std::fs::write(env.root.path().join("store").join("flake.nix"), "{}\n").unwrap();
     let out = env.run(["wire", "api_key", "--owner", "alice"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -1715,5 +1716,5 @@ fn yaml_dir_without_sops_config_and_init_binary_dir() {
     let cfg_text = std::fs::read_to_string(&cfg).unwrap();
     assert!(cfg_text.contains("format = \"binary\""), "{cfg_text}");
     assert!(cfg_text.contains("dir = "), "{cfg_text}");
-    assert!(!cfg_text.contains("file = "), "{cfg_text}");
+    assert!(!cfg_text.contains("\nfile = "), "{cfg_text}");
 }

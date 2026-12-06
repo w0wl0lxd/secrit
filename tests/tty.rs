@@ -87,16 +87,20 @@ fn rm_confirms_on_the_terminal() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("keep", b"v")), 0);
     assert_eq!(code(&env.store_value("gone", b"v")), 0);
-    let out = env.under_script_env_with(
+    let mut base = env.cmd();
+    base.env("S_BIN", common::BIN);
+    let out = env.under_script_answer(
+        &base,
         "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" rm keep",
-        &[("S_BIN", OsStr::new(common::BIN))],
+        b"[y/N] ",
         b"n\n",
     );
     assert_eq!(code(&out), 1, "{}", text(&out));
     assert!(text(&out).contains("not removed"));
-    let out = env.under_script_env_with(
+    let out = env.under_script_answer(
+        &base,
         "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" rm gone",
-        &[("S_BIN", OsStr::new(common::BIN))],
+        b"[y/N] ",
         b"y\n",
     );
     assert_eq!(code(&out), 0, "{}", text(&out));

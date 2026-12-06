@@ -714,7 +714,7 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
         expand(&v, home, &key(k))
     };
     match s.backend {
-        BackendKind::Sops => parse_sops_store(s, home, &key, &refuse, &path, &required),
+        BackendKind::Sops => parse_sops_store(name, s, home),
         BackendKind::Pass => {
             refuse(s.collection.is_some(), "collection")?;
             refuse(s.unlock.is_some(), "unlock")?;
@@ -781,14 +781,27 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
     }
 }
 
-fn parse_sops_store(
-    s: RawStore,
-    home: &Path,
-    key: &dyn Fn(&str) -> String,
-    refuse: &dyn Fn(bool, &str) -> Result<(), ConfigError>,
-    path: &dyn Fn(Option<String>, &str) -> Result<Option<PathBuf>, ConfigError>,
-    required: &dyn Fn(Option<String>, &str) -> Result<PathBuf, ConfigError>,
-) -> Result<BackendConfig, ConfigError> {
+fn parse_sops_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, ConfigError> {
+    let backend = s.backend.name();
+    let key = |k: &str| format!("stores.{name}.{k}");
+    let refuse = |present: bool, k: &str| {
+        if present {
+            Err(ConfigError::ForeignKey {
+                key: key(k),
+                backend,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let path = |v: Option<String>, k: &str| v.map(|v| expand(&v, home, &key(k))).transpose();
+    let required = |v: Option<String>, k: &str| -> Result<PathBuf, ConfigError> {
+        let v = v.ok_or_else(|| ConfigError::MissingKey {
+            key: key(k),
+            backend,
+        })?;
+        expand(&v, home, &key(k))
+    };
     refuse(s.collection.is_some(), "collection")?;
     refuse(s.unlock.is_some(), "unlock")?;
     refuse(s.prefix.is_some(), "prefix")?;
@@ -796,7 +809,7 @@ fn parse_sops_store(
     refuse(s.value.is_some(), "value")?;
     refuse(s.pinentry.is_some(), "pinentry")?;
     let is_dir = s.format.is_some_and(SopsFormat::is_dir);
-    let keys = parse_keys(&s, home, key)?;
+    let keys = parse_keys(&s, home, &key)?;
     let location = if is_dir {
         if s.file.is_some() {
             return Err(ConfigError::FormatLocation {

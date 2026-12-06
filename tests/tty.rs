@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{TestEnv, bin, code};
+use std::ffi::OsStr;
+
+use common::{TestEnv, bin, code, sh_quote};
 
 const ALT_ON: &[u8] = b"\x1b[?1049h";
 const ALT_OFF: &[u8] = b"\x1b[?1049l";
@@ -26,8 +28,11 @@ fn text(out: &std::process::Output) -> String {
 #[test]
 fn prompt_keeps_a_tab_and_asks_twice() {
     let env = TestEnv::new();
-    let inner = format!("'{}' store tabbed", common::BIN);
-    let out = env.under_script_with(&inner, b"a\tb\na\tb\n");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" store tabbed",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"a\tb\na\tb\n",
+    );
     assert_eq!(code(&out), 0, "{}", text(&out));
     assert!(text(&out).contains("again: "));
     env.assert_value("tabbed", "a\tb");
@@ -37,8 +42,11 @@ fn prompt_keeps_a_tab_and_asks_twice() {
 #[test]
 fn prompt_mismatch_fails() {
     let env = TestEnv::new();
-    let inner = format!("'{}' store n", common::BIN);
-    let out = env.under_script_with(&inner, b"one\ntwo\n");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" store n",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"one\ntwo\n",
+    );
     assert_eq!(code(&out), 1, "{}", text(&out));
     assert!(text(&out).contains("do not match"), "{}", text(&out));
     assert_eq!(env.ls(), Vec::<String>::new());
@@ -49,8 +57,11 @@ fn prompt_mismatch_fails() {
 #[test]
 fn multiline_prompt_reads_until_a_dot() {
     let env = TestEnv::new();
-    let inner = format!("'{}' store multi --multiline", common::BIN);
-    let out = env.under_script_with(&inner, b"l1\nl2\n.\n");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" store multi --multiline",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"l1\nl2\n.\n",
+    );
     assert_eq!(code(&out), 0, "{}", text(&out));
     env.assert_value("multi", "l1\nl2");
 }
@@ -59,10 +70,13 @@ fn multiline_prompt_reads_until_a_dot() {
 #[test]
 fn an_over_long_line_is_refused() {
     let env = TestEnv::new();
-    let inner = format!("'{}' store long", common::BIN);
     let mut input = vec![b'x'; 5000];
     input.push(b'\n');
-    let out = env.under_script_with(&inner, &input);
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" store long",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        &input,
+    );
     assert_eq!(code(&out), 1, "{}", text(&out));
     assert_eq!(env.ls(), Vec::<String>::new());
 }
@@ -73,10 +87,18 @@ fn rm_confirms_on_the_terminal() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("keep", b"v")), 0);
     assert_eq!(code(&env.store_value("gone", b"v")), 0);
-    let out = env.under_script_with(&format!("'{}' rm keep", common::BIN), b"n\n");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" rm keep",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"n\n",
+    );
     assert_eq!(code(&out), 1, "{}", text(&out));
     assert!(text(&out).contains("not removed"));
-    let out = env.under_script_with(&format!("'{}' rm gone", common::BIN), b"y\n");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" rm gone",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"y\n",
+    );
     assert_eq!(code(&out), 0, "{}", text(&out));
     assert_eq!(env.ls(), ["keep"]);
 }
@@ -87,7 +109,11 @@ fn rm_confirms_on_the_terminal() {
 fn reveal_keeps_the_value_on_the_alternate_screen() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("n", b"reveal-canary-4e1c")), 0);
-    let out = env.under_script_with(&format!("'{}' get n", common::BIN), b"k");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" get n",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"k",
+    );
     assert_eq!(code(&out), 0, "{}", text(&out));
     let on = find_all(&out.stdout, ALT_ON);
     let off = find_all(&out.stdout, ALT_OFF);
@@ -122,7 +148,11 @@ fn reveal_escapes_terminal_sequences() {
             })
             .unwrap();
     assert!(st.success());
-    let out = env.under_script_with(&format!("'{}' get esc", common::BIN), b"k");
+    let out = env.under_script_env_with(
+        "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" get esc",
+        &[("S_BIN", OsStr::new(common::BIN))],
+        b"k",
+    );
     assert_eq!(code(&out), 0, "{}", text(&out));
     let off = find_all(&out.stdout, ALT_OFF);
     let b = find_all(&out.stdout, b"canaryB");
@@ -141,16 +171,26 @@ fn reveal_escapes_terminal_sequences() {
 fn a_signal_during_reveal_restores_the_terminal() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("n", b"term-canary-77d0")), 0);
-    let stty = bin("stty").display().to_string();
-    let inner = format!(
-        "'{stty}' -a > before; '{secrit}' get n & pid=$!; '{sleep}' 1; kill -TERM $pid; wait $pid; echo \"rc=$?\"; '{stty}' -a > after; '{cmp}' -s before after && echo SAME-STTY",
-        secrit = common::BIN,
-        sleep = bin("sleep").display(),
-        cmp = bin("cmp").display(),
-    );
+    let stty = bin("stty");
+    let sleep = bin("sleep");
+    let cmp = bin("cmp");
+    let inner = "set -- \"$S_STTY\" \"$S_BIN\" \"$S_SLEEP\" \"$S_CMP\"; \
+                 unset S_STTY S_BIN S_SLEEP S_CMP; \
+                 \"$1\" -a > before; \"$2\" get n & pid=$!; \"$3\" 1; \
+                 kill -TERM $pid; wait $pid; echo \"rc=$?\"; \
+                 \"$1\" -a > after; \"$4\" -s before after && echo SAME-STTY";
     // stdin stays open: `script` types ^D when its stdin ends, and in raw
     // mode that is a key press.
-    let out = env.under_script_held(&inner);
+    let out = env.under_script_held_env_with(
+        &env.cmd(),
+        inner,
+        &[
+            ("S_STTY", stty.as_os_str()),
+            ("S_BIN", OsStr::new(common::BIN)),
+            ("S_SLEEP", sleep.as_os_str()),
+            ("S_CMP", cmp.as_os_str()),
+        ],
+    );
     let t = text(&out);
     assert!(t.contains("rc=130"), "{t}");
     assert!(t.contains("SAME-STTY"), "{t}");
@@ -176,27 +216,32 @@ fn term_ends_get_stdout_on_a_stalled_pipe() {
     let wrapper = env.script(
         "sops-marker",
         &format!(
-            "'{}' \"$@\"\nrc=$?\necho done >> '{}'\nexit $rc",
-            env.sops.display(),
-            marker.display()
+            "{} \"$@\"\nrc=$?\necho done >> {}\nexit $rc",
+            sh_quote(&env.sops),
+            sh_quote(&marker)
         ),
     );
     env.write_config_with(&wrapper, "");
-    let inner = format!(
-        "( printf '%01000d' 0; '{secrit}' get big --stdout & echo $! > pid; wait $!; echo $? > rc ) | '{sleep}' 60 &
+    let sleep = bin("sleep");
+    let inner = "set -- \"$S_BIN\" \"$S_SLEEP\" \"$S_MARKER\"
+unset S_BIN S_SLEEP S_MARKER
+( printf '%01000d' 0; \"$1\" get big --stdout & echo $! > pid; wait $!; echo $? > rc ) | \"$2\" 60 &
 reader=$!
-i=0; while [ ! -s '{marker}' ] && [ $i -lt 600 ]; do '{sleep}' 0.05; i=$((i+1)); done
-'{sleep}' 0.5
+i=0; while [ ! -s \"$3\" ] && [ $i -lt 600 ]; do \"$2\" 0.05; i=$((i+1)); done
+\"$2\" 0.5
 read p < pid
 kill -TERM $p
-i=0; while [ ! -s rc ] && [ $i -lt 200 ]; do '{sleep}' 0.05; i=$((i+1)); done
+i=0; while [ ! -s rc ] && [ $i -lt 200 ]; do \"$2\" 0.05; i=$((i+1)); done
 if [ -s rc ]; then read r < rc; echo \"rc=$r\"; else echo STILL-RUNNING; kill -KILL $p; fi
-kill $reader",
-        secrit = common::BIN,
-        sleep = bin("sleep").display(),
-        marker = marker.display(),
+kill $reader";
+    let out = env.under_script_env(
+        inner,
+        &[
+            ("S_BIN", OsStr::new(common::BIN)),
+            ("S_SLEEP", sleep.as_os_str()),
+            ("S_MARKER", marker.as_os_str()),
+        ],
     );
-    let out = env.under_script(&inner);
     let t = text(&out);
     assert!(marker.exists(), "the decrypt never finished: {t}");
     // 143 = 128 + SIGTERM: the default action, not the deferred exit 130.
@@ -220,8 +265,10 @@ fn agent_cmd(env: &TestEnv) -> std::process::Command {
 #[test]
 fn the_typed_name_confirms_a_store_under_an_agent() {
     let env = TestEnv::new();
-    let inner = format!("printf gate-value | '{}' store n", common::BIN);
-    let out = env.under_script_answer(&agent_cmd(&env), &inner, PROMPT, b"n\n");
+    let mut base = agent_cmd(&env);
+    base.env("S_BIN", common::BIN);
+    let inner = "set -- \"$S_BIN\"; unset S_BIN; printf gate-value | \"$1\" store n";
+    let out = env.under_script_answer(&base, inner, PROMPT, b"n\n");
     let t = text(&out);
     assert_eq!(code(&out), 0, "{t}");
     assert!(
@@ -237,8 +284,10 @@ fn the_typed_name_confirms_a_store_under_an_agent() {
 fn y_does_not_confirm_a_store() {
     let env = TestEnv::new();
     let before = env.store_bytes();
-    let inner = format!("printf v | '{}' store n", common::BIN);
-    let out = env.under_script_answer(&agent_cmd(&env), &inner, PROMPT, b"y\n");
+    let mut base = agent_cmd(&env);
+    base.env("S_BIN", common::BIN);
+    let inner = "set -- \"$S_BIN\"; unset S_BIN; printf v | \"$1\" store n";
+    let out = env.under_script_answer(&base, inner, PROMPT, b"y\n");
     let t = text(&out);
     assert_eq!(code(&out), 3, "{t}");
     assert!(t.contains("not confirmed"), "{t}");
@@ -253,12 +302,13 @@ fn input_typed_before_the_gate_prompt_is_discarded() {
     let hook = env.hook_dir();
     let mut base = agent_cmd(&env);
     base.env("SECRIT_TEST_HOOK", "gate-flush=pause")
-        .env("SECRIT_TEST_HOOK_DIR", &hook);
+        .env("SECRIT_TEST_HOOK_DIR", &hook)
+        .env("S_BIN", common::BIN);
     let before = env.store_bytes();
-    let inner = format!("printf v | '{}' store n", common::BIN);
+    let inner = "set -- \"$S_BIN\"; unset S_BIN; printf v | \"$1\" store n";
     let out = env.under_script_typing(
         &base,
-        &inner,
+        inner,
         |input| {
             env.wait_for_hook(1);
             std::io::Write::write_all(input, b"n\n").unwrap();
@@ -279,8 +329,10 @@ fn input_typed_before_the_gate_prompt_is_discarded() {
 fn rm_yes_still_asks_under_an_agent() {
     let env = TestEnv::new();
     assert_eq!(code(&env.store_value("n", b"v")), 0);
-    let inner = format!("'{}' rm n --yes", common::BIN);
-    let out = env.under_script_answer(&agent_cmd(&env), &inner, PROMPT, b"n\n");
+    let mut base = agent_cmd(&env);
+    base.env("S_BIN", common::BIN);
+    let inner = "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" rm n --yes";
+    let out = env.under_script_answer(&base, inner, PROMPT, b"n\n");
     let t = text(&out);
     assert_eq!(code(&out), 0, "{t}");
     assert!(t.contains("--yes does not skip"), "{t}");
@@ -295,12 +347,11 @@ fn rm_yes_still_asks_under_an_agent() {
 fn the_ancestor_walk_finds_an_unset_variable() {
     let env = TestEnv::new();
     let before = env.store_bytes();
-    let inner = format!(
-        "printf v | '{}' -u CLAUDECODE '{}' store n",
-        bin("env").display(),
-        common::BIN
-    );
-    let out = env.under_script_answer(&agent_cmd(&env), &inner, PROMPT, b"no\n");
+    let mut base = agent_cmd(&env);
+    base.env("S_ENV", bin("env")).env("S_BIN", common::BIN);
+    let inner = "set -- \"$S_ENV\" \"$S_BIN\"; unset S_ENV S_BIN; \
+                 printf v | \"$1\" -u CLAUDECODE \"$2\" store n";
+    let out = env.under_script_answer(&base, inner, PROMPT, b"no\n");
     let t = text(&out);
     assert_eq!(code(&out), 3, "{t}");
     assert!(t.contains("CLAUDECODE is set in ancestor process "), "{t}");
@@ -324,26 +375,34 @@ fn a_reparented_command_without_the_variable_bypasses_the_gate() {
     let rc = env.root.path().join("rc");
     let log = env.root.path().join("log");
     let parents = env.root.path().join("parents");
-    let sh = "/bin/sh";
-    let sleep = bin("sleep").display().to_string();
+    let sleep = bin("sleep");
+    let env_bin = bin("env");
     let helper = env.script(
         "orphan",
         &format!(
-            "parent=$1\nwhile kill -0 \"$parent\" 2>/dev/null; do '{sleep}' 0.05; done\nread -r s < /proc/$$/stat; set -- $s; echo \"$parent $4\" > '{parents}'\n'{secrit}' store n < '{value}' > '{log}' 2>&1\necho $? > '{rc}'",
-            secrit = common::BIN,
-            value = value.display(),
-            log = log.display(),
-            rc = rc.display(),
-            parents = parents.display(),
+            "parent=$1\nwhile kill -0 \"$parent\" 2>/dev/null; do {sleep} 0.05; done\nread -r s < /proc/$$/stat; set -- $s; echo \"$parent $4\" > {parents}\n{secrit} store n < {value} > {log} 2>&1\necho $? > {rc}",
+            sleep = sh_quote(&sleep),
+            secrit = sh_quote(std::path::Path::new(common::BIN)),
+            value = sh_quote(&value),
+            log = sh_quote(&log),
+            rc = sh_quote(&rc),
+            parents = sh_quote(&parents),
         ),
     );
-    let inner = format!(
-        "'{sh}' -c '\"{env}\" -u CLAUDECODE \"{helper}\" $$ & exit 0'\ni=0; while [ ! -s '{rc}' ] && [ $i -lt 600 ]; do '{sleep}' 0.05; i=$((i+1)); done",
-        env = bin("env").display(),
-        helper = helper.display(),
-        rc = rc.display(),
+    let inner = "set -- \"$S_ENV\" \"$S_HELPER\" \"$S_RC\" \"$S_SLEEP\"
+unset S_ENV S_HELPER S_RC S_SLEEP
+/bin/sh -c '\"$1\" -u CLAUDECODE \"$2\" $$ & exit 0' sh \"$1\" \"$2\"
+i=0; while [ ! -s \"$3\" ] && [ $i -lt 600 ]; do \"$4\" 0.05; i=$((i+1)); done";
+    let out = env.under_script_held_env_with(
+        &agent_cmd(&env),
+        inner,
+        &[
+            ("S_ENV", env_bin.as_os_str()),
+            ("S_HELPER", helper.as_os_str()),
+            ("S_RC", rc.as_os_str()),
+            ("S_SLEEP", sleep.as_os_str()),
+        ],
     );
-    let out = env.under_script_held_with(&agent_cmd(&env), &inner);
     let log = std::fs::read_to_string(&log).unwrap_or_default();
     assert_eq!(
         std::fs::read_to_string(&rc).unwrap_or_default().trim(),

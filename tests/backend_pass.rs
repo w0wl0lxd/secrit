@@ -692,6 +692,11 @@ fn init_pass_new_config_is_gated_under_an_agent() {
     let out = run_cmd(cmd, ["init", "--backend", "pass", "--pass-dir", dir], None);
     assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(
+        stderr(&out).contains("refused: no terminal to confirm on."),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
         !f.config_file.exists(),
         "gated init must not create the config file"
     );
@@ -746,16 +751,35 @@ fn concurrent_pass_replace_serializes_under_the_lock() {
 }
 
 /// A symlinked prefix directory is refused by `make_entry_dir` before any
-/// write can follow it.
+/// write can follow it, both when the symlink is the leaf component and when
+/// it is an intermediate component of a multi-segment prefix (whether or not
+/// the nested directory exists inside the symlink target).
 #[test]
 fn a_symlinked_prefix_directory_is_refused() {
     let f = PassFixture::new();
     let target = f.root.path().join("outside");
     std::fs::create_dir(&target).unwrap();
     std::os::unix::fs::symlink(&target, f.store_dir.join("sym")).unwrap();
+
+    // Leaf symlink component.
     f.write_config("prefix = \"sym\"\n");
     let out = f.store_value("n", b"v");
     assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
     assert!(!target.join("n.gpg").exists());
+
+    // Multi-segment prefix where intermediate `sym` is a symlink and
+    // `outside/sub` does not exist yet.
+    f.write_config("prefix = \"sym/sub\"\n");
+    let out = f.store_value("n", b"v");
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(!target.join("sub").exists());
+
+    // Multi-segment prefix where `outside/sub` already exists.
+    std::fs::create_dir(target.join("sub")).unwrap();
+    let out = f.store_value("n", b"v");
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    assert!(!target.join("sub").join("n.gpg").exists());
 }

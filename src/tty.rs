@@ -279,8 +279,12 @@ pub fn confirm_yes(question: &str) -> Result<bool, Error> {
     let mut len = 0;
     match read_line(&tty, &mut buf, &mut len) {
         Ok(LineEnd::Newline | LineEnd::Eof) => Ok(is_yes(&buf[..len])),
-        // A long answer is not "y" or "yes".
-        Err(ReadError::BufferFull | ReadError::LineTooLong) => Ok(false),
+        // A long answer is not "y" or "yes"; discard the rest so it never
+        // reaches the next reader.
+        Err(ReadError::BufferFull | ReadError::LineTooLong) => {
+            let _ = tcflush(&tty, QueueSelector::IFlush);
+            Ok(false)
+        }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
         Err(ReadError::Io(e)) => Err(io(e)),
     }

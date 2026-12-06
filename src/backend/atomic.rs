@@ -71,6 +71,13 @@ pub struct FileStore {
     lock_timeout: Duration,
 }
 
+/// Outcome of [`FileStore::write_new_in_dir`], keeping `Errno::EXIST`
+/// distinct so `write_or_create` can retry through the replace path.
+enum CreateNewError {
+    Exists,
+    Backend(BackendError),
+}
+
 /// The store file as one read saw it.
 pub struct Snapshot {
     dev: Dev,
@@ -219,6 +226,13 @@ impl FileStore {
         self.check_dir_fd(&dir)?;
         let bytes = make()?;
         self.write_new_in_dir(&dir, temp_ext, bytes.as_ref())
+            .map_err(|e| match e {
+                CreateNewError::Exists => BackendError::Unsafe {
+                    path: self.file.clone(),
+                    reason: "it appeared while secrit created it; nothing was replaced".into(),
+                },
+                CreateNewError::Backend(e) => e,
+            })
     }
 
     /// Run `edit` under the lock (PLAN 8.1). A change of the file under the
@@ -249,8 +263,15 @@ impl FileStore {
             return self.retry_attempts(&dir, edit);
         }
         let bytes = make()?;
-        self.write_new_in_dir(&dir, edit.temp_ext(), bytes.as_ref())?;
-        Ok(WriteReport::default())
+        match self.write_new_in_dir(&dir, edit.temp_ext(), bytes.as_ref()) {
+            Ok(()) => Ok(WriteReport::default()),
+            Err(CreateNewError::Exists) if !create_only => self.retry_attempts(&dir, edit),
+            Err(CreateNewError::Exists) => Err(BackendError::Unsafe {
+                path: self.file.clone(),
+                reason: "it appeared while secrit created it; nothing was replaced".into(),
+            }),
+            Err(CreateNewError::Backend(e)) => Err(e),
+        }
     }
 
     fn acquire_dir_lock(
@@ -292,27 +313,41 @@ impl FileStore {
         dir: &OwnedFd,
         temp_ext: &str,
         bytes: &[u8],
-    ) -> Result<(), BackendError> {
-        let tmp = TempCopy::create(dir, &self.dir, &self.base, temp_ext, bytes)?;
-        let (fd, _) = read_entry(dir, &tmp.name, &tmp.path, true)?;
-        sync(&fd).map_err(|e| io_err("fsync the new store file", &tmp.path, e))?;
+    ) -> Result<(), CreateNewError> {
+        let tmp = TempCopy::create(dir, &self.dir, &self.base, temp_ext, bytes)
+            .map_err(CreateNewError::Backend)?;
+        let (fd, _) =
+            read_entry(dir, &tmp.name, &tmp.path, true).map_err(CreateNewError::Backend)?;
+        sync(&fd).map_err(|e| {
+            CreateNewError::Backend(io_err("fsync the new store file", &tmp.path, e))
+        })?;
         if signals::pending() {
-            return Err(BackendError::Interrupted);
+            return Err(CreateNewError::Backend(BackendError::Interrupted));
         }
         rename_noreplace(dir, &tmp.name, dir, &self.base).map_err(|e| match e {
-            Errno::EXIST => BackendError::Unsafe {
-                path: self.file.clone(),
-                reason: "it appeared while secrit created it; nothing was replaced".into(),
-            },
-            e => io_err("rename the new store file into place", &self.file, e),
+            Errno::EXIST => CreateNewError::Exists,
+            e => CreateNewError::Backend(io_err(
+                "rename the new store file into place",
+                &self.file,
+                e,
+            )),
         })?;
         tmp.disarm();
-        sync(dir).map_err(|e| io_err("fsync the store directory", &self.dir, e))
+        sync(dir)
+            .map_err(|e| CreateNewError::Backend(io_err("fsync the store directory", &self.dir, e)))
     }
 
     fn entry_present(&self, dir: &OwnedFd) -> Result<bool, BackendError> {
         match rustix::fs::statat(dir, &self.base, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => Ok(true),
+            Ok(st) => {
+                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                    return Err(BackendError::Unsafe {
+                        path: self.file.clone(),
+                        reason: "it is a symlink or not a regular file".into(),
+                    });
+                }
+                Ok(true)
+            }
             Err(Errno::NOENT) => Ok(false),
             Err(e) => Err(io_err("stat", &self.file, e)),
         }

@@ -350,6 +350,22 @@ fn store_name(store_flag: Option<&str>, existing: Option<&Config>) -> String {
         .to_owned()
 }
 
+/// Refuse before resolving external tools when the write gate would refuse
+/// anyway (no controlling terminal).
+fn refuse_if_no_tty_gate() -> Result<(), Error> {
+    if crate::testhook::gate_open() {
+        return Ok(());
+    }
+    let tty_opens = crate::agent::tty_opens();
+    if matches!(
+        crate::agent::write_gate(crate::agent::detect_tty(tty_opens), tty_opens),
+        crate::agent::WriteGate::Refuse
+    ) {
+        return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
+    }
+    Ok(())
+}
+
 /// `init` for a pass store (v0.2 plan 6.4). secrit does not create a
 /// password store: `pass init` or `gopass init` does, with its git setup.
 /// init checks the directory, the `.gpg-id` and that each recipient key is
@@ -412,6 +428,12 @@ fn pass_steps(
     };
     let tools_config = existing.map_or_else(ToolsConfig::default, |c| c.tools.clone());
     let lock_timeout = existing.map_or(Duration::from_secs(30), |c| c.lock_timeout);
+    // When creating a new config, refuse an ungated agent with no terminal
+    // before resolving gpg (which has no PATH fallback until S16). Under a
+    // terminal, keep the interactive gate prompt after the read-only checks.
+    if !args.dry_run && existing.is_none() {
+        refuse_if_no_tty_gate()?;
+    }
     let gpg = tools::resolve(tools::GPG, &tools_config.gpg, None)?;
     let backend = PassBackend::new(&store, gpg.path.clone(), lock_timeout, &env)?;
     let (a, b, c) = backend.gpg_version()?;

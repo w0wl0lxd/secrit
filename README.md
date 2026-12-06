@@ -109,11 +109,14 @@ your system package manager (for example `brew install sops age`, your distribut
 package, or a release binary). A non-Nix build has no baked-in tool paths: secrit resolves
 `sops`, `age-keygen` and `gpg` from `PATH`, checks each binary and its directory with the
 same ownership and mode rule as a configured tool (refusing any unsafe binary with exit 3),
-and prints a warning. Set `tools.sops` or `tools.gpg` in the config to an absolute path to
-pin it and remove the warning; `secrit doctor` shows each tool's source (`baked`, `config`
-or `PATH`). Version-manager shims (`/mise/shims/`, `/.asdf/shims/`, `/aquaproj-aqua/bin/`)
-are refused with exit 3 because secrit runs tools with a cleared environment that lacks
-the real `HOME`; point `tools.<name>` at the real binary (for example the output of
+and prints a warning. On macOS with Homebrew, `/opt/homebrew/bin` defaults to mode `0775`
+(group `admin`), which the trust check refuses; either run `chmod g-w /opt/homebrew/bin`
+or point `tools.sops` at `$(brew --prefix sops)/bin/sops` (Cellar `0755`). Set
+`tools.sops` or `tools.gpg` in the config to an absolute path to pin it and remove the
+warning; `secrit doctor` shows each tool's source (`baked`, `config` or `PATH`).
+Version-manager shims (`/mise/shims/`, `/.asdf/shims/`, `/aquaproj-aqua/bin/`) are refused
+with exit 3 because secrit runs tools with a cleared environment that lacks the real
+`HOME`; point `tools.<name>` at the real binary (for example the output of
 `mise which sops`). secrit needs sops 3.11 or newer.
 
 ## Configure

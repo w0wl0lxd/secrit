@@ -89,7 +89,7 @@ fn directory(b: &PassBackend) -> Result<String, String> {
     // The write-path checks of the entries directory, on a probe name.
     let probe = FileStore::new(
         b.entries().join(".secrit-doctor"),
-        None,
+        crate::lock::RuntimeDir::Missing,
         None,
         std::time::Duration::ZERO,
     )

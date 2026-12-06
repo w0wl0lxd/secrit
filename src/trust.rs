@@ -3,19 +3,24 @@
 //! the `.sops.yaml` that secrit passes to sops (SEC-12), and the sops key
 //! sources of v0.2 (plan 6.2): a key command and an age plugin directory.
 //!
-//! The rule: after symlinks are followed, the file is a regular file owned by
-//! this user or root, and neither the file nor its directory is writable by
-//! group or others (a sticky directory is accepted). A Nix store path passes:
-//! it is root-owned and read-only. For a symlinked tool, the directory that
-//! holds the link is checked too, so a symlink inside a group-writable
-//! directory cannot be swapped for another target.
+//! The rule: every directory traversed and every symlink hop followed must be
+//! owned by this user, root, or the Nix store, and no traversed directory may
+//! be writable by group or others (a sticky directory is accepted). The final
+//! target must be a regular file owned by this user, root, or the Nix store,
+//! and not writable by group or others. A Nix store path passes: it is
+//! root-owned and read-only.
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The uid that an unmapped owner shows as inside a user namespace.
 const DEFAULT_OVERFLOW_UID: u32 = 65534;
+
+/// Maximum symlink expansions allowed while walking a path (matches Linux `MAXSYMLINKS`).
+const MAX_SYMLINK_HOPS: usize = 40;
 
 fn overflow_uid() -> u32 {
     std::fs::read_to_string("/proc/sys/kernel/overflowuid")
@@ -55,16 +60,13 @@ pub enum TrustError {
 
 const STICKY: u32 = 0o1000;
 
-/// Check that the directory `dir` (after following symlinks) is owned by
-/// this user, root, or the Nix store, and is not writable by group or others
-/// (unless sticky).
-fn check_parent_dir(dir: &Path) -> Result<(), TrustError> {
-    let dir = std::fs::canonicalize(dir)?;
-    let dmeta = std::fs::metadata(&dir)?;
-    if !owner_ok(&dir, &dmeta) {
+/// Check that a directory's metadata is owned by this user, root, or the Nix
+/// store, and is not writable by group or others (unless sticky).
+fn check_dir_meta(dir: &Path, meta: &Metadata) -> Result<(), TrustError> {
+    if !owner_ok(dir, meta) {
         return Err(TrustError::Unsafe("its directory is owned by another user"));
     }
-    if dmeta.mode() & 0o022 != 0 && dmeta.mode() & STICKY == 0 {
+    if meta.mode() & 0o022 != 0 && meta.mode() & STICKY == 0 {
         return Err(TrustError::Unsafe(
             "its directory is writable by group or others",
         ));
@@ -72,10 +74,103 @@ fn check_parent_dir(dir: &Path) -> Result<(), TrustError> {
     Ok(())
 }
 
+/// One queued path step while expanding symlinks explicitly.
+enum Step {
+    Root,
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components(path: &Path, out: &mut Vec<Step>) -> Result<(), TrustError> {
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(Step::Root),
+            Component::CurDir => {}
+            Component::ParentDir => out.push(Step::Parent),
+            Component::Normal(s) => out.push(Step::Normal(s.to_os_string())),
+            Component::Prefix(_) => return Err(TrustError::Unsafe("unsupported path prefix")),
+        }
+    }
+    Ok(())
+}
+
+/// Walk `path` component by component, expanding every symlink hop explicitly
+/// (bounded by [`MAX_SYMLINK_HOPS`]) and checking every traversed directory
+/// and symlink along the way. Returns the resolved canonical path and its
+/// final `symlink_metadata`.
+fn resolve_trusted(path: &Path) -> Result<(PathBuf, Metadata), TrustError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut initial = Vec::new();
+    push_components(&abs, &mut initial)?;
+    let mut pending: VecDeque<Step> = initial.into();
+
+    let mut current = PathBuf::from("/");
+    let mut current_meta = std::fs::symlink_metadata(&current)?;
+    check_dir_meta(&current, &current_meta)?;
+    let mut hops: usize = 0;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            Step::Root => {
+                current = PathBuf::from("/");
+                current_meta = std::fs::symlink_metadata(&current)?;
+                check_dir_meta(&current, &current_meta)?;
+            }
+            Step::Parent => {
+                current.pop();
+                current_meta = std::fs::symlink_metadata(&current)?;
+                check_dir_meta(&current, &current_meta)?;
+            }
+            Step::Normal(part) => {
+                let next = current.join(&part);
+                let meta = std::fs::symlink_metadata(&next)?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(TrustError::Unsafe("too many levels of symbolic links"));
+                    }
+                    if !owner_ok(&next, &meta) {
+                        return Err(TrustError::Unsafe("a symlink is owned by another user"));
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    let mut expanded = Vec::new();
+                    push_components(&target, &mut expanded)?;
+                    for s in expanded.into_iter().rev() {
+                        pending.push_front(s);
+                    }
+                } else if ft.is_dir() {
+                    // Only intermediate directories are checked with the
+                    // parent-directory rule here; the caller inspects the
+                    // final target itself (for example check_file rejects
+                    // directories as "not a regular file").
+                    if !pending.is_empty() {
+                        check_dir_meta(&next, &meta)?;
+                    }
+                    current = next;
+                    current_meta = meta;
+                } else if pending.is_empty() {
+                    current = next;
+                    current_meta = meta;
+                } else {
+                    // A non-directory with more path components remaining
+                    // fails with ENOTDIR, matching OS path resolution.
+                    let _ = std::fs::symlink_metadata(next.join("x"))?;
+                    return Err(TrustError::Unsafe("not a directory"));
+                }
+            }
+        }
+    }
+    Ok((current, current_meta))
+}
+
 /// Check `path` by the rule above. Returns the resolved target.
 pub fn check_file(path: &Path) -> Result<PathBuf, TrustError> {
-    let target = std::fs::canonicalize(path)?;
-    let meta = std::fs::metadata(&target)?;
+    let (target, meta) = resolve_trusted(path)?;
     if !meta.is_file() {
         return Err(TrustError::Unsafe("not a regular file"));
     }
@@ -85,13 +180,9 @@ pub fn check_file(path: &Path) -> Result<PathBuf, TrustError> {
     if meta.mode() & 0o022 != 0 {
         return Err(TrustError::Unsafe("writable by group or others"));
     }
-    if let Some(link_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        check_parent_dir(link_dir)?;
+    if target.parent().is_none() {
+        return Err(TrustError::Unsafe("it has no parent directory"));
     }
-    let dir = target
-        .parent()
-        .ok_or(TrustError::Unsafe("it has no parent directory"))?;
-    check_parent_dir(dir)?;
     Ok(target)
 }
 
@@ -267,5 +358,74 @@ mod tests {
             ))
         ));
         chmod(&link_dir, 0o700);
+    }
+
+    #[test]
+    fn symlinked_parent_dir_in_writable_dir_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        chmod(d.path(), 0o700);
+        let safe_bin = d.path().join("safe-bin");
+        std::fs::create_dir(&safe_bin).unwrap();
+        chmod(&safe_bin, 0o755);
+        let target = safe_bin.join("sops");
+        std::fs::write(&target, "x").unwrap();
+        chmod(&target, 0o755);
+
+        let writable = d.path().join("writable");
+        std::fs::create_dir(&writable).unwrap();
+        let dir_link = writable.join("bin");
+        std::os::unix::fs::symlink(&safe_bin, &dir_link).unwrap();
+        chmod(&writable, 0o775);
+
+        let via_link = dir_link.join("sops");
+        assert!(matches!(
+            check_file(&via_link),
+            Err(TrustError::Unsafe(
+                "its directory is writable by group or others"
+            ))
+        ));
+
+        chmod(&writable, 0o755);
+        assert_eq!(
+            check_file(&via_link).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
+    }
+
+    #[test]
+    fn multi_hop_symlink_through_writable_intermediate_dir_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        chmod(d.path(), 0o700);
+
+        let safe_a = d.path().join("safe-a");
+        let mid_writable = d.path().join("mid-writable");
+        let safe_target_dir = d.path().join("safe-target");
+        for dir in [&safe_a, &mid_writable, &safe_target_dir] {
+            std::fs::create_dir(dir).unwrap();
+            chmod(dir, 0o755);
+        }
+        let target = safe_target_dir.join("sops");
+        std::fs::write(&target, "x").unwrap();
+        chmod(&target, 0o755);
+
+        // /safe-a/a -> /mid-writable/b -> /safe-target/sops
+        let hop_b = mid_writable.join("b");
+        std::os::unix::fs::symlink(&target, &hop_b).unwrap();
+        let hop_a = safe_a.join("a");
+        std::os::unix::fs::symlink(&hop_b, &hop_a).unwrap();
+
+        chmod(&mid_writable, 0o775);
+        assert!(matches!(
+            check_file(&hop_a),
+            Err(TrustError::Unsafe(
+                "its directory is writable by group or others"
+            ))
+        ));
+
+        chmod(&mid_writable, 0o755);
+        assert_eq!(
+            check_file(&hop_a).unwrap(),
+            std::fs::canonicalize(&target).unwrap()
+        );
     }
 }

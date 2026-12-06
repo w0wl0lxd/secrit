@@ -17,17 +17,37 @@ pub const BAKED_SOPS: Option<&str> = option_env!("SECRIT_SOPS_BIN");
 pub const BAKED_AGE_KEYGEN: Option<&str> = option_env!("SECRIT_AGE_KEYGEN_BIN");
 pub const BAKED_GPG: Option<&str> = option_env!("SECRIT_GPG_BIN");
 
-/// Path substrings that mark a version-manager shim directory (v0.2 plan 8.1).
-/// A shim passes `trust::check_file` (it canonicalizes to a user-owned 0755
-/// binary) but needs the real `HOME` or `PATH`, which secrit's child does not
-/// get.
-const SHIM_DIRS: &[&str] = &["/mise/shims/", "/.asdf/shims/", "/aquaproj-aqua/bin/"];
+/// Path component sequences that mark a version-manager shim directory
+/// (v0.2 plan 8.1). A shim passes `trust::check_file` (it canonicalizes to
+/// a user-owned 0755 binary) but needs the real `HOME` or `PATH`, which
+/// secrit's child does not get.
+const SHIM_COMPONENT_SEQS: &[&[&str]] = &[
+    &["mise", "shims"],
+    &[".asdf", "shims"],
+    &["aquaproj-aqua", "bin"],
+];
 
 /// Whether `path` lies inside a known version-manager shim directory.
+/// Matches consecutive path components in the parent directory rather than
+/// raw substrings, so an unrelated directory whose name merely contains a
+/// shim substring is not refused.
 #[must_use]
 pub fn is_shim_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    SHIM_DIRS.iter().any(|dir| s.contains(dir))
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let comps: Vec<&OsStr> = parent
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    SHIM_COMPONENT_SEQS.iter().any(|seq| {
+        comps
+            .windows(seq.len())
+            .any(|w| w.iter().zip(*seq).all(|(a, b)| *a == OsStr::new(b)))
+    })
 }
 
 /// The text of `secrit --version`: the version, the baked-in tool paths,
@@ -55,7 +75,7 @@ pub fn long_version() -> String {
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error(
-        "{program} not found; install it (for example 'brew install sops age', 'nix profile add nixpkgs#sops nixpkgs#age', your distribution package, or a release binary) or set tools.{key} in the config"
+        "{program} not found; install it (for example 'brew install sops age', 'nix profile add nixpkgs#sops nixpkgs#age', your distribution package, or a release binary) or set tools.{key} in the config (on macOS with Homebrew, /opt/homebrew/bin is often 0775: either 'chmod g-w /opt/homebrew/bin' or set tools.{key} to \"$(brew --prefix {program})/bin/{program}\")"
     )]
     NotFound {
         program: &'static str,
@@ -66,9 +86,10 @@ pub enum ToolError {
         program: &'static str,
         path: PathBuf,
     },
-    #[error("refusing {program} at {}: {reason}", path.display())]
+    #[error("refusing {program} at {}: {reason}{}", path.display(), homebrew_hint(program, key, path, reason))]
     Unsafe {
         program: &'static str,
+        key: &'static str,
         path: PathBuf,
         reason: String,
     },
@@ -81,6 +102,16 @@ pub enum ToolError {
         key: &'static str,
         path: PathBuf,
     },
+}
+
+fn homebrew_hint(program: &str, key: &str, path: &Path, reason: &str) -> String {
+    if reason.contains("writable by group or others") && path.starts_with("/opt/homebrew") {
+        format!(
+            " (Homebrew's /opt/homebrew/bin defaults to mode 0775 on macOS; run 'chmod g-w /opt/homebrew/bin' or set tools.{key} to \"$(brew --prefix {program})/bin/{program}\")"
+        )
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,7 +164,13 @@ pub const GPG: Program = Program {
     baked: BAKED_GPG,
 };
 
-fn check_tool_path(program: Program, path: &Path, configured: bool) -> Result<(), ToolError> {
+fn check_tool_path(program: Program, path: &Path, configured: bool) -> Result<PathBuf, ToolError> {
+    if configured && std::fs::symlink_metadata(path).is_err() {
+        return Err(ToolError::Missing {
+            program: program.name,
+            path: path.to_path_buf(),
+        });
+    }
     if is_shim_path(path) {
         return Err(ToolError::Shim {
             program: program.name,
@@ -150,7 +187,7 @@ fn check_tool_path(program: Program, path: &Path, configured: bool) -> Result<()
                     path: path.to_path_buf(),
                 });
             }
-            Ok(())
+            Ok(target)
         }
         Err(TrustError::Io(_)) if configured => Err(ToolError::Missing {
             program: program.name,
@@ -158,11 +195,13 @@ fn check_tool_path(program: Program, path: &Path, configured: bool) -> Result<()
         }),
         Err(TrustError::Io(e)) => Err(ToolError::Unsafe {
             program: program.name,
+            key: program.config_key,
             path: path.to_path_buf(),
             reason: e.to_string(),
         }),
         Err(TrustError::Unsafe(reason)) => Err(ToolError::Unsafe {
             program: program.name,
+            key: program.config_key,
             path: path.to_path_buf(),
             reason: reason.into(),
         }),
@@ -178,9 +217,9 @@ pub fn resolve(
     if let ToolSetting::Path(p) = setting {
         // The configured binary receives the plaintext value on stdin, so it
         // must be as trusted as the config file itself (SEC-10).
-        check_tool_path(program, p, true)?;
+        let target = check_tool_path(program, p, true)?;
         return Ok(ResolvedTool {
-            path: p.clone(),
+            path: target,
             source: ToolSource::Configured,
         });
     }
@@ -206,9 +245,9 @@ pub fn resolve(
     let found = which::which_in(program.name, Some(joined), "/").map_err(|_| not_found())?;
     // A PATH tool gets the same trust rule as a configured one, and shims
     // are refused (T52, v0.2 plan 8.1).
-    check_tool_path(program, &found, false)?;
+    let target = check_tool_path(program, &found, false)?;
     Ok(ResolvedTool {
-        path: found,
+        path: target,
         source: ToolSource::Path,
     })
 }
@@ -253,7 +292,7 @@ mod tests {
         assert_eq!(
             r,
             ResolvedTool {
-                path: configured,
+                path: std::fs::canonicalize(&configured).unwrap(),
                 source: ToolSource::Configured
             }
         );
@@ -278,10 +317,63 @@ mod tests {
         assert_eq!(
             r,
             ResolvedTool {
-                path: on_path,
+                path: std::fs::canonicalize(&on_path).unwrap(),
                 source: ToolSource::Path
             }
         );
+    }
+
+    #[test]
+    fn resolve_returns_canonical_target_for_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let real_dir = d.path().join("real");
+        let link_dir = d.path().join("links");
+        let real = fake_bin(&real_dir, "sops");
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&link_dir).unwrap();
+        std::fs::set_permissions(&link_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = link_dir.join("sops");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let prog = Program {
+            name: "sops",
+            config_key: "sops",
+            baked: None,
+        };
+        let canonical = std::fs::canonicalize(&real).unwrap();
+        let by_path = resolve(prog, &ToolSetting::Auto, Some(link_dir.as_os_str())).unwrap();
+        assert_eq!(by_path.path, canonical);
+        let by_cfg = resolve(prog, &ToolSetting::Path(link), None).unwrap();
+        assert_eq!(by_cfg.path, canonical);
+    }
+
+    #[test]
+    fn missing_configured_shim_path_reports_missing_and_substring_is_not_shim() {
+        let d = tempfile::tempdir().unwrap();
+        let missing_shim = d.path().join("mise").join("shims").join("sops");
+        assert!(matches!(
+            resolve(program(None), &ToolSetting::Path(missing_shim), None),
+            Err(ToolError::Missing { .. })
+        ));
+        assert!(!is_shim_path(Path::new("/usr/local/notmise/shims/sops")));
+        assert!(!is_shim_path(Path::new("/opt/mise/shims-extra/sops")));
+        assert!(is_shim_path(Path::new(
+            "/home/u/.local/share/mise/shims/sops"
+        )));
+    }
+
+    #[test]
+    fn homebrew_unsafe_error_includes_fix_hint() {
+        let err = ToolError::Unsafe {
+            program: "sops",
+            key: "sops",
+            path: PathBuf::from("/opt/homebrew/bin/sops"),
+            reason: "its directory is writable by group or others".into(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("chmod g-w /opt/homebrew/bin"), "{msg}");
+        assert!(msg.contains("brew --prefix sops"), "{msg}");
     }
 
     /// T52 (v0.2 plan 8.1): a tool found on PATH in a group-writable

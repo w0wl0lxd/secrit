@@ -7,12 +7,12 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Dev, FlockOperation, Mode, OFlags, flock, openat};
+use rustix::fs::{Dev, FileType, FlockOperation, Mode, OFlags, flock, fstat, mkdirat, openat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
@@ -39,51 +39,123 @@ pub enum LockError {
     Interrupted,
 }
 
+/// The resolved runtime directory, or why none is usable. Stored in backends
+/// and re-checked at lock acquisition so an unsafe fallback directory
+/// propagates as [`LockError::UnsafeDir`] (exit 3) instead of becoming
+/// [`LockError::NoRuntimeDir`] (exit 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeDir {
+    /// `$XDG_RUNTIME_DIR` (absolute path).
+    Explicit(PathBuf),
+    /// Linux `/run/user/<uid>` fallback (validated with `O_NOFOLLOW` + `fstat`
+    /// both at resolution and when opening the lock).
+    Fallback(PathBuf),
+    /// No runtime directory is available.
+    Missing,
+    /// A fallback candidate exists but failed the ownership/mode/symlink check.
+    Unsafe { path: PathBuf, reason: &'static str },
+}
+
+impl RuntimeDir {
+    /// Check that the runtime directory is usable and return it, or return
+    /// [`LockError::NoRuntimeDir`] / [`LockError::UnsafeDir`] without losing
+    /// the error variant.
+    pub fn as_path(&self) -> Result<&Path, LockError> {
+        match self {
+            Self::Explicit(p) | Self::Fallback(p) => Ok(p),
+            Self::Missing => Err(LockError::NoRuntimeDir),
+            Self::Unsafe { path, reason } => Err(LockError::UnsafeDir {
+                path: path.clone(),
+                reason,
+            }),
+        }
+    }
+}
+
 /// Resolve the base directory for lock files (v0.2 plan 8.2):
 /// `$XDG_RUNTIME_DIR` when it is set to an absolute path; else on Linux,
 /// `/run/user/<uid>` when it exists, is not a symlink, is owned by this uid
 /// and has exact mode 0700.
 pub fn runtime_dir(env: &Env) -> Result<PathBuf, LockError> {
+    resolve_runtime_dir(env).as_path().map(Path::to_path_buf)
+}
+
+/// Like [`runtime_dir`], returning a cloneable [`RuntimeDir`] that preserves
+/// [`LockError::UnsafeDir`] until lock acquisition time.
+#[must_use]
+pub fn resolve_runtime_dir(env: &Env) -> RuntimeDir {
     if let Some(dir) = env("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
     {
-        return Ok(dir);
+        return RuntimeDir::Explicit(dir);
     }
     #[cfg(target_os = "linux")]
     {
         let uid = rustix::process::getuid().as_raw();
         let fallback = PathBuf::from(format!("/run/user/{uid}"));
-        check_linux_fallback(&fallback, uid)
+        resolve_linux_fallback(&fallback, uid)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Err(LockError::NoRuntimeDir)
+        RuntimeDir::Missing
     }
 }
 
-/// Check a candidate `/run/user/<uid>` fallback directory: it must exist, be
-/// a real directory (not a symlink), be owned by `uid`, and have mode 0700
-/// (v0.2 plan 8.2).
+/// Open and validate a candidate `/run/user/<uid>` fallback directory via
+/// `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` + `fstat`: it
+/// must exist, be a real directory (not a symlink), be owned by `uid`, and
+/// have exact mode 0700 (v0.2 plan 8.2).
 #[cfg(any(target_os = "linux", test))]
-fn check_linux_fallback(dir: &Path, uid: u32) -> Result<PathBuf, LockError> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else {
-        return Err(LockError::NoRuntimeDir);
-    };
+fn open_linux_fallback(dir: &Path, uid: u32) -> Result<OwnedFd, LockError> {
     let bad = |reason| LockError::UnsafeDir {
         path: dir.to_path_buf(),
         reason,
     };
-    if !meta.is_dir() {
+    let fd = match openat(
+        rustix::fs::CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Err(LockError::NoRuntimeDir),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(bad("not a directory (or a symlink)")),
+        Err(e) => {
+            return Err(LockError::Io {
+                path: dir.to_path_buf(),
+                source: e.into(),
+            });
+        }
+    };
+    let st = fstat(&fd).map_err(|e| LockError::Io {
+        path: dir.to_path_buf(),
+        source: e.into(),
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return Err(bad("not a directory (or a symlink)"));
     }
-    if meta.uid() != uid {
+    if st.st_uid != uid {
         return Err(bad("owned by another user"));
     }
-    if meta.mode() & 0o777 != 0o700 {
+    if st.st_mode & 0o777 != 0o700 {
         return Err(bad("mode must be 0700"));
     }
-    Ok(dir.to_path_buf())
+    Ok(fd)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_fallback(dir: &Path, uid: u32) -> RuntimeDir {
+    match open_linux_fallback(dir, uid) {
+        Ok(_fd) => RuntimeDir::Fallback(dir.to_path_buf()),
+        Err(LockError::UnsafeDir { path, reason }) => RuntimeDir::Unsafe { path, reason },
+        Err(
+            LockError::NoRuntimeDir
+            | LockError::Io { .. }
+            | LockError::Timeout { .. }
+            | LockError::Interrupted,
+        ) => RuntimeDir::Missing,
+    }
 }
 
 /// A held lock. Dropping it closes the file, which releases the `flock`.
@@ -132,20 +204,70 @@ pub fn keyed_lock_path(runtime_dir: &Path, kind: &str, parts: &[&[u8]]) -> PathB
 }
 
 /// Take an exclusive lock on `path`, waiting at most `timeout`.
+///
+/// Opens the base runtime directory, creates and opens `secrit/` relative to
+/// it via `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` + `fstat`, and
+/// opens the lock file relative to the validated `secrit/` fd, closing the
+/// TOCTOU window between validation and lock creation.
 pub fn acquire(path: &Path, timeout: Duration) -> Result<StoreLock, LockError> {
-    let dir = path.parent().ok_or(LockError::NoRuntimeDir)?;
-    ensure_private_dir(dir)?;
+    acquire_inner(path, timeout, false)
+}
+
+/// Acquire a lock relative to a resolved [`RuntimeDir`], enforcing the strict
+/// 0700 Linux fallback rule directly on the opened directory fd when the
+/// runtime directory came from `/run/user/<uid>`.
+pub fn acquire_in(
+    runtime: &RuntimeDir,
+    lock_file: &Path,
+    timeout: Duration,
+) -> Result<StoreLock, LockError> {
+    let _ = runtime.as_path()?;
+    acquire_inner(
+        lock_file,
+        timeout,
+        matches!(runtime, RuntimeDir::Fallback(_)),
+    )
+}
+
+fn acquire_inner(
+    path: &Path,
+    timeout: Duration,
+    require_base_0700: bool,
+) -> Result<StoreLock, LockError> {
+    let secrit_dir = path.parent().ok_or(LockError::NoRuntimeDir)?;
+    let lock_name = path.file_name().ok_or(LockError::NoRuntimeDir)?;
+    let dir_fd = open_private_lock_dir(secrit_dir, require_base_0700)?;
+    let uid = rustix::process::getuid().as_raw();
     let io = |e: std::io::Error| LockError::Io {
         path: path.to_path_buf(),
         source: e,
     };
     let fd = openat(
-        rustix::fs::CWD,
-        path,
+        &dir_fd,
+        lock_name,
         OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )
-    .map_err(|e| io(e.into()))?;
+    .map_err(|e| match e {
+        Errno::LOOP => LockError::UnsafeDir {
+            path: path.to_path_buf(),
+            reason: "lock file is a symlink",
+        },
+        other => io(other.into()),
+    })?;
+    let st = fstat(&fd).map_err(|e| io(e.into()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(LockError::UnsafeDir {
+            path: path.to_path_buf(),
+            reason: "lock file is not a regular file",
+        });
+    }
+    if st.st_uid != uid {
+        return Err(LockError::UnsafeDir {
+            path: path.to_path_buf(),
+            reason: "lock file is owned by another user",
+        });
+    }
     let deadline = Instant::now() + timeout;
     loop {
         match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
@@ -171,35 +293,93 @@ pub fn acquire(path: &Path, timeout: Duration) -> Result<StoreLock, LockError> {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), LockError> {
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+/// Open and validate a directory without following a trailing symlink.
+fn open_dir_nofollow(
+    dirfd: impl rustix::fd::AsFd,
+    target: &OsStr,
+    display_path: &Path,
+) -> Result<(OwnedFd, rustix::fs::Stat), LockError> {
+    let fd = openat(
+        dirfd,
+        target,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        Errno::LOOP | Errno::NOTDIR => LockError::UnsafeDir {
+            path: display_path.to_path_buf(),
+            reason: "not a directory (or a symlink)",
+        },
+        other => LockError::Io {
+            path: display_path.to_path_buf(),
+            source: other.into(),
+        },
+    })?;
+    let st = fstat(&fd).map_err(|e| LockError::Io {
+        path: display_path.to_path_buf(),
+        source: e.into(),
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(LockError::UnsafeDir {
+            path: display_path.to_path_buf(),
+            reason: "not a directory (or a symlink)",
+        });
+    }
+    Ok((fd, st))
+}
+
+/// Open the base runtime directory (without following a trailing symlink) and
+/// create/open `secrit/` relative to that fd, verifying ownership and mode
+/// via `fstat` on the open descriptor.
+fn open_private_lock_dir(secrit_dir: &Path, require_base_0700: bool) -> Result<OwnedFd, LockError> {
+    let uid = rustix::process::getuid().as_raw();
+    let bad = |path: &Path, reason| LockError::UnsafeDir {
+        path: path.to_path_buf(),
+        reason,
+    };
+    let (base_fd, sub_name) = match (secrit_dir.parent(), secrit_dir.file_name()) {
+        (Some(base), Some(name)) if !base.as_os_str().is_empty() => {
+            let (base_fd, bst) = open_dir_nofollow(rustix::fs::CWD, base.as_os_str(), base)?;
+            if bst.st_uid != uid {
+                return Err(bad(base, "owned by another user"));
+            }
+            if require_base_0700 {
+                if bst.st_mode & 0o777 != 0o700 {
+                    return Err(bad(base, "mode must be 0700"));
+                }
+            } else if bst.st_mode & 0o022 != 0 {
+                return Err(bad(base, "writable by group or others"));
+            }
+            (Some(base_fd), name)
+        }
+        _ => (None, secrit_dir.as_os_str()),
+    };
+
+    let mkdir_res = match &base_fd {
+        Some(bfd) => mkdirat(bfd, sub_name, Mode::from_raw_mode(0o700)),
+        None => mkdirat(rustix::fs::CWD, secrit_dir, Mode::from_raw_mode(0o700)),
+    };
+    match mkdir_res {
+        Ok(()) | Err(Errno::EXIST) => {}
         Err(e) => {
             return Err(LockError::Io {
-                path: dir.to_path_buf(),
-                source: e,
+                path: secrit_dir.to_path_buf(),
+                source: e.into(),
             });
         }
     }
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| LockError::Io {
-        path: dir.to_path_buf(),
-        source: e,
-    })?;
-    let bad = |reason| LockError::UnsafeDir {
-        path: dir.to_path_buf(),
-        reason,
+
+    let (dir_fd, st) = match &base_fd {
+        Some(bfd) => open_dir_nofollow(bfd, sub_name, secrit_dir)?,
+        None => open_dir_nofollow(rustix::fs::CWD, secrit_dir.as_os_str(), secrit_dir)?,
     };
-    if !meta.is_dir() {
-        return Err(bad("not a directory (or a symlink)"));
+    if st.st_uid != uid {
+        return Err(bad(secrit_dir, "owned by another user"));
     }
-    if meta.uid() != rustix::process::getuid().as_raw() {
-        return Err(bad("owned by another user"));
+    if st.st_mode & 0o077 != 0 {
+        return Err(bad(secrit_dir, "readable or writable by group or others"));
     }
-    if meta.mode() & 0o077 != 0 {
-        return Err(bad("readable or writable by group or others"));
-    }
-    Ok(())
+    Ok(dir_fd)
 }
 
 #[cfg(test)]
@@ -271,19 +451,19 @@ mod tests {
         let uid = rustix::process::getuid().as_raw();
         let missing = root.path().join("missing");
         assert!(matches!(
-            check_linux_fallback(&missing, uid),
+            open_linux_fallback(&missing, uid),
             Err(LockError::NoRuntimeDir)
         ));
 
         let good = root.path().join("run-user");
         std::fs::create_dir(&good).unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(check_linux_fallback(&good, uid).unwrap(), good);
+        assert!(open_linux_fallback(&good, uid).is_ok());
 
         // Any mode other than 0700 is refused.
         for bad_mode in [0o755, 0o750, 0o770, 0o777, 0o500] {
             std::fs::set_permissions(&good, std::fs::Permissions::from_mode(bad_mode)).unwrap();
-            let err = check_linux_fallback(&good, uid).unwrap_err();
+            let err = open_linux_fallback(&good, uid).unwrap_err();
             assert!(
                 matches!(err, LockError::UnsafeDir { .. }),
                 "mode {bad_mode:o}: {err}"
@@ -295,7 +475,7 @@ mod tests {
         // Another owner is refused.
         let other_uid = uid.wrapping_add(1);
         assert!(matches!(
-            check_linux_fallback(&good, other_uid),
+            open_linux_fallback(&good, other_uid),
             Err(LockError::UnsafeDir { .. })
         ));
 
@@ -303,7 +483,57 @@ mod tests {
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&good, &link).unwrap();
         assert!(matches!(
-            check_linux_fallback(&link, uid),
+            open_linux_fallback(&link, uid),
+            Err(LockError::UnsafeDir { .. })
+        ));
+    }
+
+    /// `UnsafeDir` from an unsafe fallback candidate must propagate through
+    /// `RuntimeDir::as_path` and `acquire_in` as `LockError::UnsafeDir`
+    /// (exit 3), not be collapsed into `LockError::NoRuntimeDir` (exit 1).
+    #[test]
+    fn unsafe_fallback_dir_propagates_as_unsafe_dir_not_no_runtime_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let bad_dir = root.path().join("run-user-bad");
+        std::fs::create_dir(&bad_dir).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_linux_fallback(&bad_dir, uid);
+        assert!(matches!(
+            resolved.as_path(),
+            Err(LockError::UnsafeDir { .. })
+        ));
+        let dummy = lock_path(&bad_dir, 1, 2, OsStr::new("s.yaml"));
+        assert!(matches!(
+            acquire_in(&resolved, &dummy, Duration::from_millis(10)),
+            Err(LockError::UnsafeDir { .. })
+        ));
+    }
+
+    #[test]
+    fn acquire_refuses_symlinked_lock_dir_and_lock_file() {
+        let rt = tempfile::tempdir().unwrap();
+        let real = rt.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&real, rt.path().join("secrit")).unwrap();
+        let p = lock_path(rt.path(), 1, 2, OsStr::new("s.yaml"));
+        assert!(matches!(
+            acquire(&p, Duration::from_millis(10)),
+            Err(LockError::UnsafeDir { .. })
+        ));
+
+        let rt2 = tempfile::tempdir().unwrap();
+        let secrit_dir = rt2.path().join("secrit");
+        std::fs::create_dir(&secrit_dir).unwrap();
+        std::fs::set_permissions(&secrit_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p2 = lock_path(rt2.path(), 1, 2, OsStr::new("s.yaml"));
+        let decoy = rt2.path().join("decoy");
+        std::fs::write(&decoy, "").unwrap();
+        std::os::unix::fs::symlink(&decoy, &p2).unwrap();
+        assert!(matches!(
+            acquire(&p2, Duration::from_millis(10)),
             Err(LockError::UnsafeDir { .. })
         ));
     }

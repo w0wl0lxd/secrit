@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use crate::config::Env;
+use crate::lock::RuntimeDir;
 
 /// The value of `var` when it is an absolute path.
 fn abs_var(env: &Env, var: &str) -> Option<PathBuf> {
@@ -22,9 +23,11 @@ pub fn default_age_key_file(env: &Env) -> Option<PathBuf> {
 
 /// The directory of the lock files: `$XDG_RUNTIME_DIR`, or on Linux
 /// `/run/user/<uid>` when it exists, is owned by this user and has mode
-/// 0700 (v0.2 plan 8.2).
-pub fn runtime_dir(env: &Env) -> Option<PathBuf> {
-    crate::lock::runtime_dir(env).ok()
+/// 0700 (v0.2 plan 8.2). Preserves [`crate::lock::LockError::UnsafeDir`]
+/// inside [`RuntimeDir::Unsafe`] so callers do not turn an unsafe fallback
+/// directory into `NoRuntimeDir`.
+pub fn runtime_dir(env: &Env) -> RuntimeDir {
+    crate::lock::resolve_runtime_dir(env)
 }
 
 /// `$XDG_RUNTIME_DIR` when it is set to an absolute path, without fallback.
@@ -92,7 +95,9 @@ mod tests {
             None
         );
         assert_eq!(
-            runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "/run/u")])).as_deref(),
+            runtime_dir(&env_of(&[("XDG_RUNTIME_DIR", "/run/u")]))
+                .as_path()
+                .ok(),
             Some(Path::new("/run/u"))
         );
     }

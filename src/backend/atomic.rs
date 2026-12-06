@@ -28,7 +28,7 @@ use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 
 use super::{BackendError, MAX_RETRIES, WriteReport};
-use crate::lock::{self, LockError};
+use crate::lock::{self, RuntimeDir};
 use crate::signals;
 use crate::testhook;
 
@@ -66,7 +66,7 @@ pub struct FileStore {
     file: PathBuf,
     dir: PathBuf,
     base: OsString,
-    runtime_dir: Option<PathBuf>,
+    runtime_dir: RuntimeDir,
     backup_dir: Option<PathBuf>,
     lock_timeout: Duration,
 }
@@ -150,7 +150,7 @@ impl FileStore {
     /// fails every write that needs a backup.
     pub fn new(
         file: PathBuf,
-        runtime_dir: Option<PathBuf>,
+        runtime_dir: RuntimeDir,
         backup_root: Option<&Path>,
         lock_timeout: Duration,
     ) -> Result<Self, BackendError> {
@@ -238,7 +238,7 @@ impl FileStore {
     /// Run `edit` under the lock (PLAN 8.1). A change of the file under the
     /// edit starts it over, at most [`MAX_RETRIES`] times.
     pub fn write<E: FileEdit>(&self, edit: &E) -> Result<WriteReport, BackendError> {
-        let runtime = self.runtime_dir.as_deref().ok_or(LockError::NoRuntimeDir)?;
+        let runtime = self.runtime_dir.as_path()?;
         let dir = self.open_dir()?;
         let dst = self.check_dir_fd(&dir)?;
         let lock_path = lock::lock_path(runtime, dst.st_dev, dst.st_ino, &self.base);
@@ -250,7 +250,7 @@ impl FileStore {
         // Until the rename (or the cleanup) is done, a signal only sets the
         // flag that the lock wait, the tool wait and the protocol poll.
         let _critical = signals::Critical::enter();
-        let _lock = lock::acquire(&lock_path, self.lock_timeout)?;
+        let _lock = lock::acquire_in(&self.runtime_dir, &lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
         // The first try, then at most MAX_RETRIES more (PLAN 8.1, step 11).
         for _ in 0..=MAX_RETRIES {
@@ -762,7 +762,13 @@ mod tests {
     /// `.gitignore` probe asks about the names that writes use.
     #[test]
     fn temp_names_have_the_v01_shape() {
-        let store = FileStore::new("/s/main.yaml".into(), None, None, Duration::ZERO).unwrap();
+        let store = FileStore::new(
+            "/s/main.yaml".into(),
+            RuntimeDir::Missing,
+            None,
+            Duration::ZERO,
+        )
+        .unwrap();
         assert_eq!(
             temp_sample(store.file(), "yaml"),
             Path::new("/s/.main.yaml.secrit-0000000000000000.yaml")

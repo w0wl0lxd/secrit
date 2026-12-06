@@ -96,6 +96,7 @@ mod tests {
             }),
             Error::Tool(ToolError::Unsafe {
                 program: "sops",
+                key: "sops",
                 path: p.clone(),
                 reason: "writable by group or others".into(),
             }),

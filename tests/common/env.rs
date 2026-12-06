@@ -234,6 +234,18 @@ impl Dirs {
         run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], None)
     }
 
+    /// [`Self::under_script_env`], with `input` typed into the terminal.
+    pub fn under_script_env_with(
+        &self,
+        inner: &str,
+        envs: &[(&str, &OsStr)],
+        input: &[u8],
+    ) -> Output {
+        let mut s = self.script_cmd();
+        s.envs(envs.iter().copied());
+        run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], Some(input))
+    }
+
     /// [`Self::under_script`], with `script`'s stdin held open until it
     /// exits, so no end-of-input reaches the terminal.
     pub fn under_script_held(&self, inner: &str) -> Output {
@@ -242,7 +254,18 @@ impl Dirs {
 
     /// [`Self::under_script_held`] with the environment of `base`.
     pub fn under_script_held_with(&self, base: &Command, inner: &str) -> Output {
+        self.under_script_held_env_with(base, inner, &[])
+    }
+
+    /// [`Self::under_script_held_with`], with `envs` added to the environment.
+    pub fn under_script_held_env_with(
+        &self,
+        base: &Command,
+        inner: &str,
+        envs: &[(&str, &OsStr)],
+    ) -> Output {
         let mut s = self.script_cmd_for(base, inner);
+        s.envs(envs.iter().copied());
         s.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

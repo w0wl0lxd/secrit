@@ -49,10 +49,12 @@ pub enum RuntimeDir {
     Explicit(PathBuf),
     /// Linux `/run/user/<uid>` fallback (validated with `O_NOFOLLOW` + `fstat`
     /// both at resolution and when opening the lock).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Fallback(PathBuf),
     /// No runtime directory is available.
     Missing,
     /// A fallback candidate exists but failed the ownership/mode/symlink check.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Unsafe { path: PathBuf, reason: &'static str },
 }
 
@@ -72,16 +74,11 @@ impl RuntimeDir {
     }
 }
 
-/// Resolve the base directory for lock files (v0.2 plan 8.2):
-/// `$XDG_RUNTIME_DIR` when it is set to an absolute path; else on Linux,
-/// `/run/user/<uid>` when it exists, is not a symlink, is owned by this uid
-/// and has exact mode 0700.
-pub fn runtime_dir(env: &Env) -> Result<PathBuf, LockError> {
-    resolve_runtime_dir(env).as_path().map(Path::to_path_buf)
-}
-
-/// Like [`runtime_dir`], returning a cloneable [`RuntimeDir`] that preserves
-/// [`LockError::UnsafeDir`] until lock acquisition time.
+/// Resolve the base directory for lock files (v0.2 plan 8.2), returning a
+/// cloneable [`RuntimeDir`] that preserves [`LockError::UnsafeDir`] until lock
+/// acquisition time: `$XDG_RUNTIME_DIR` when it is set to an absolute path;
+/// else on Linux, `/run/user/<uid>` when it exists, is not a symlink, is owned
+/// by this uid and has exact mode 0700.
 #[must_use]
 pub fn resolve_runtime_dir(env: &Env) -> RuntimeDir {
     if let Some(dir) = env("XDG_RUNTIME_DIR")
@@ -209,6 +206,7 @@ pub fn keyed_lock_path(runtime_dir: &Path, kind: &str, parts: &[&[u8]]) -> PathB
 /// it via `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` + `fstat`, and
 /// opens the lock file relative to the validated `secrit/` fd, closing the
 /// TOCTOU window between validation and lock creation.
+#[cfg(test)]
 pub fn acquire(path: &Path, timeout: Duration) -> Result<StoreLock, LockError> {
     acquire_inner(path, timeout, false)
 }

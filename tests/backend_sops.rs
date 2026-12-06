@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -1686,7 +1687,6 @@ fn yaml_dir_without_sops_config_and_init_binary_dir() {
     // `init --format binary --sops-dir ... --write-sops-config` creates a
     // 0700 directory, a `.sops.yaml` with `[^/]+\.bin$`, and a config with
     // `dir = ...` and `format = "binary"`.
-    use std::os::unix::fs::MetadataExt;
     let base = env.root.path().join("init-bin");
     let cfg = base.join("config.toml");
     let key = base.join("keys.txt");

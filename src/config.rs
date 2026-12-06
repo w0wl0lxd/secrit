@@ -722,6 +722,7 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
             refuse(s.value.is_some(), "value")?;
             refuse(s.pinentry.is_some(), "pinentry")?;
             let is_dir = s.format.is_some_and(SopsFormat::is_dir);
+            let keys = parse_keys(&s, home, &key)?;
             let location = if is_dir {
                 if s.file.is_some() {
                     return Err(ConfigError::FormatLocation {
@@ -743,7 +744,6 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
                 }
                 required(s.file, "file")?
             };
-            let keys = parse_keys(&s, home, &key)?;
             // v0.2 plan 6.1.4: binary format has no name binding, so a
             // gated (plugin identity) store refuses format = "binary".
             if s.format == Some(SopsFormat::Binary)

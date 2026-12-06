@@ -1301,7 +1301,7 @@ fn create_via_o_tmpfile(
     ) {
         Ok(()) => {}
         // Some sandboxes hide /proc or disallow AT_SYMLINK_FOLLOW linkat.
-        Err(Errno::NOENT | Errno::OPNOTSUPP | Errno::PERM | Errno::ACCES) => {
+        Err(Errno::NOENT | Errno::OPNOTSUPP | Errno::PERM | Errno::ACCESS) => {
             return Err(TmpfileResult::Unsupported);
         }
         Err(Errno::EXIST) => {
@@ -1654,13 +1654,13 @@ fn strip_yaml_age_recipient(bytes: &[u8], recipient: &str) -> Result<Vec<u8>, St
     }
 
     let needle = format!("recipient: {recipient}");
-    let needle_dq = format!("recipient: \"{recipient}\"");
-    let needle_sq = format!("recipient: '{recipient}'");
+    let double_quoted = format!("recipient: \"{recipient}\"");
+    let single_quoted = format!("recipient: '{recipient}'");
     let mut matched = Vec::new();
     for (start, end) in &items {
         let has_recipient = lines[*start..*end].iter().any(|l| {
             let t = l.trim().trim_start_matches("- ").trim();
-            t == needle || t == needle_dq || t == needle_sq
+            t == needle || t == double_quoted || t == single_quoted
         });
         if has_recipient {
             matched.push((*start, *end));
@@ -1866,6 +1866,7 @@ impl Fe {
 }
 
 /// RFC 7748 X25519 scalar multiplication of the standard basepoint `u = 9`.
+#[allow(clippy::many_single_char_names)]
 fn x25519_base(secret: &[u8; 32]) -> [u8; 32] {
     let mut k = *secret;
     k[0] &= 248;

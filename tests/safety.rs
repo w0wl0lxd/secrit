@@ -548,17 +548,15 @@ fn config_source_is_shown_and_tools_are_checked() {
 
     // B-2: init and doctor name the file too, and -q hides it.
     let line = format!(
-        "secrit: using config {} from SECRIT_CONFIG\n",
+        "secrit: using config {} from SECRIT_CONFIG",
         env.config_file.display()
     );
     for args in [&["init", "--dry-run"][..], &["doctor"][..]] {
         let out = env.run(args, None);
         assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
-        assert!(
-            stderr(&out).starts_with(&line),
-            "{args:?}: {}",
-            stderr(&out)
-        );
+        let err = stderr(&out);
+        let first_non_warning = err.lines().find(|l| !l.starts_with("secrit: warning:"));
+        assert_eq!(first_non_warning, Some(line.as_str()), "{args:?}: {err}");
         let quiet = env.run(args.iter().chain(&["-q"]), None);
         assert_eq!(code(&quiet), 0, "{args:?}: {}", stderr(&quiet));
         assert!(!stderr(&quiet).contains("using config"), "{args:?}");

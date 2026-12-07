@@ -70,7 +70,14 @@ fn multiline_prompt_reads_until_a_dot() {
 #[test]
 fn an_over_long_line_is_refused() {
     let env = TestEnv::new();
-    let mut input = vec![b'x'; 5000];
+    // macOS's kernel canonical input buffer is 1024 bytes (`PC_MAX_CANON`),
+    // so writing more than 1023 bytes + '\n' blocks the BSD `script` writer
+    // indefinitely. `CANON_LINE_MAX` is 1023 on macOS and 4095 on Linux.
+    #[cfg(target_os = "macos")]
+    let n = 1023;
+    #[cfg(not(target_os = "macos"))]
+    let n = 5000;
+    let mut input = vec![b'x'; n];
     input.push(b'\n');
     let out = env.under_script_env_with(
         "set -- \"$S_BIN\"; unset S_BIN; exec \"$1\" store long",

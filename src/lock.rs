@@ -85,13 +85,19 @@ impl RuntimeDir {
 #[cfg(target_os = "macos")]
 const MACOS_TMPDIR_PREFIX: &str = "/private/var/folders";
 
+/// macOS `/var` is a symlink to `private/var`; `$TMPDIR` typically starts with
+/// `/var/folders/...` rather than `/private/var/folders/...`.
+#[cfg(target_os = "macos")]
+const MACOS_TMPDIR_VAR_ALIAS: &str = "/var/folders";
+
 /// Resolve the base directory for lock files (v0.2 plan 8.2), returning a
 /// cloneable [`RuntimeDir`] that preserves [`LockError::UnsafeDir`] until lock
 /// acquisition time: `$XDG_RUNTIME_DIR` when it is set to an absolute path;
 /// else on Linux, `/run/user/<uid>` when it exists, is not a symlink, is owned
-/// by this uid and has exact mode 0700; else on macOS, `$TMPDIR` when it
-/// canonicalizes under `/private/var/folders/`, is owned by this uid and has
-/// exact mode 0700.
+/// by this uid and has exact mode 0700; else on macOS, `$TMPDIR` when it lies
+/// strictly under `/private/var/folders/` (after rewriting a leading
+/// `/var/folders/` alias), is not a symlink, is owned by this uid and has exact
+/// mode 0700.
 #[must_use]
 pub fn resolve_runtime_dir(env: &Env) -> RuntimeDir {
     if let Some(dir) = env("XDG_RUNTIME_DIR")
@@ -112,7 +118,12 @@ pub fn resolve_runtime_dir(env: &Env) -> RuntimeDir {
         let Some(tmpdir) = env("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute()) else {
             return RuntimeDir::Missing;
         };
-        resolve_macos_tmpdir_fallback(&tmpdir, Path::new(MACOS_TMPDIR_PREFIX), uid)
+        resolve_macos_tmpdir_fallback(
+            &tmpdir,
+            Path::new(MACOS_TMPDIR_VAR_ALIAS),
+            Path::new(MACOS_TMPDIR_PREFIX),
+            uid,
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -176,20 +187,63 @@ fn resolve_fallback_dir(dir: &Path, uid: u32) -> RuntimeDir {
     }
 }
 
-/// Resolve the macOS `$TMPDIR` fallback (v0.2 plan 8.2): canonicalize
-/// `tmpdir` (so `/var/folders/...` resolves through the `/var -> private/var`
-/// symlink), require it to lie strictly under `allowed_prefix`
-/// (`/private/var/folders`), and validate the canonical directory with
+/// Strip trailing slashes from an absolute path (preserving `"/"`) so
+/// `symlink_metadata` inspects the leaf entry itself instead of following a
+/// trailing symlink.
+#[cfg(any(target_os = "macos", test))]
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    let trimmed = bytes.iter().rposition(|&b| b != b'/').map_or(
+        if bytes.is_empty() {
+            &bytes[..0]
+        } else {
+            &bytes[..1]
+        },
+        |last| &bytes[..=last],
+    );
+    PathBuf::from(OsStr::from_bytes(trimmed))
+}
+
+/// Resolve the macOS `$TMPDIR` fallback (v0.2 plan 8.2): strip trailing
+/// slashes, reject `..` traversal components, rewrite only the known macOS
+/// `/var/folders/...` -> `/private/var/folders/...` alias, require the path to
+/// lie strictly under `allowed_prefix`, check `symlink_metadata` so a symlink
+/// at the leaf `$TMPDIR` is rejected as [`RuntimeDir::Unsafe`] instead of
+/// being dereferenced, and validate the directory with
 /// `openat(O_NOFOLLOW | O_DIRECTORY)` + `fstat` for `uid` and mode `0700`.
 #[cfg(any(target_os = "macos", test))]
-fn resolve_macos_tmpdir_fallback(tmpdir: &Path, allowed_prefix: &Path, uid: u32) -> RuntimeDir {
-    let Ok(canonical) = std::fs::canonicalize(tmpdir) else {
-        return RuntimeDir::Missing;
-    };
-    if !canonical.starts_with(allowed_prefix) || canonical == allowed_prefix {
+fn resolve_macos_tmpdir_fallback(
+    tmpdir: &Path,
+    var_alias_prefix: &Path,
+    allowed_prefix: &Path,
+    uid: u32,
+) -> RuntimeDir {
+    let clean = strip_trailing_slashes(tmpdir);
+    if clean
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return RuntimeDir::Missing;
     }
-    resolve_fallback_dir(&canonical, uid)
+    let normalized = if let Ok(rest) = clean.strip_prefix(var_alias_prefix) {
+        allowed_prefix.join(rest)
+    } else {
+        clean
+    };
+    if !normalized.starts_with(allowed_prefix) || normalized == allowed_prefix {
+        return RuntimeDir::Missing;
+    }
+    match std::fs::symlink_metadata(&normalized) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return RuntimeDir::Unsafe {
+                path: normalized,
+                reason: "is a symlink",
+            };
+        }
+        Ok(_) => {}
+        Err(_) => return RuntimeDir::Missing,
+    }
+    resolve_fallback_dir(&normalized, uid)
 }
 
 /// A held lock. Dropping it closes the file, which releases the `flock`.
@@ -249,8 +303,9 @@ pub fn acquire(path: &Path, timeout: Duration) -> Result<StoreLock, LockError> {
 }
 
 /// Acquire a lock relative to a resolved [`RuntimeDir`], enforcing the strict
-/// 0700 Linux fallback rule directly on the opened directory fd when the
-/// runtime directory came from `/run/user/<uid>`.
+/// 0700 fallback rule directly on the opened directory fd when the runtime
+/// directory came from a platform fallback (Linux `/run/user/<uid>` or macOS
+/// `$TMPDIR`).
 pub fn acquire_in(
     runtime: &RuntimeDir,
     lock_file: &Path,
@@ -524,10 +579,11 @@ mod tests {
     }
 
     /// v0.2 plan 8.2 (S17): macOS `$TMPDIR` fallback accepts a 0700 directory
-    /// canonicalizing strictly under the allowed prefix (including through a
-    /// symlinked prefix like `/var -> /private/var`), rejects paths outside
-    /// the prefix (such as `/tmp`), and surfaces non-0700 or wrong-owner dirs
-    /// as `RuntimeDir::Unsafe`.
+    /// strictly under the allowed prefix (including through the `/var/folders`
+    /// -> `/private/var/folders` alias and with a trailing slash), rejects
+    /// paths outside the prefix (such as `/tmp`) or containing `..`, and
+    /// surfaces a symlinked `$TMPDIR`, non-0700, or wrong-owner dir as
+    /// `RuntimeDir::Unsafe`.
     #[test]
     fn macos_tmpdir_fallback_checks_prefix_owner_and_mode() {
         let root = tempfile::tempdir().unwrap();
@@ -541,21 +597,30 @@ mod tests {
         // Symlinked alias (mirrors macOS `/var/folders/...` -> `/private/var/folders/...`).
         let var_alias = canonical_root.join("var");
         std::os::unix::fs::symlink(canonical_root.join("private").join("var"), &var_alias).unwrap();
-        let via_alias = var_alias.join("folders").join("ab").join("user-t");
+        let var_folders = var_alias.join("folders");
+        let via_alias = var_folders.join("ab").join("user-t");
 
         assert_eq!(
-            resolve_macos_tmpdir_fallback(&via_alias, &allowed, uid),
+            resolve_macos_tmpdir_fallback(&via_alias, &var_folders, &allowed, uid),
+            RuntimeDir::Fallback(per_user.clone())
+        );
+
+        // Trailing slash (as macOS launchd sets on `$TMPDIR`) is stripped cleanly.
+        let mut with_slash = via_alias.as_os_str().to_os_string();
+        with_slash.push("/");
+        assert_eq!(
+            resolve_macos_tmpdir_fallback(Path::new(&with_slash), &var_folders, &allowed, uid),
             RuntimeDir::Fallback(per_user.clone())
         );
 
         // Acquiring a lock through the resolved Fallback works end to end.
-        let resolved = resolve_macos_tmpdir_fallback(&via_alias, &allowed, uid);
+        let resolved = resolve_macos_tmpdir_fallback(&via_alias, &var_folders, &allowed, uid);
         let lp = lock_path(resolved.as_path().unwrap(), 1, 2, OsStr::new("s.yaml"));
         assert!(acquire_in(&resolved, &lp, Duration::from_millis(50)).is_ok());
 
         // The prefix itself is not a per-user TMPDIR.
         assert_eq!(
-            resolve_macos_tmpdir_fallback(&allowed, &allowed, uid),
+            resolve_macos_tmpdir_fallback(&allowed, &var_folders, &allowed, uid),
             RuntimeDir::Missing
         );
 
@@ -564,30 +629,87 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
         std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
-            resolve_macos_tmpdir_fallback(&outside, &allowed, uid),
+            resolve_macos_tmpdir_fallback(&outside, &var_folders, &allowed, uid),
+            RuntimeDir::Missing
+        );
+
+        // A path with `..` traversal is ignored.
+        let traversal = allowed.join("ab").join("..").join("ab").join("user-t");
+        assert_eq!(
+            resolve_macos_tmpdir_fallback(&traversal, &var_folders, &allowed, uid),
             RuntimeDir::Missing
         );
 
         // A non-existent path returns Missing.
         assert_eq!(
-            resolve_macos_tmpdir_fallback(&allowed.join("nope"), &allowed, uid),
+            resolve_macos_tmpdir_fallback(&allowed.join("nope"), &var_folders, &allowed, uid),
             RuntimeDir::Missing
         );
 
         // Wrong owner under the prefix surfaces as Unsafe.
         let other_uid = uid.wrapping_add(1);
         assert!(matches!(
-            resolve_macos_tmpdir_fallback(&via_alias, &allowed, other_uid),
+            resolve_macos_tmpdir_fallback(&via_alias, &var_folders, &allowed, other_uid),
             RuntimeDir::Unsafe { .. }
         ));
 
         // Mode other than 0700 under the prefix surfaces as Unsafe.
         std::fs::set_permissions(&per_user, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(
-            resolve_macos_tmpdir_fallback(&via_alias, &allowed, uid),
+            resolve_macos_tmpdir_fallback(&via_alias, &var_folders, &allowed, uid),
             RuntimeDir::Unsafe { .. }
         ));
         std::fs::set_permissions(&per_user, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A symlinked `$TMPDIR` (even when pointing at a valid 0700 directory
+    /// under the allowed prefix, and even with a trailing slash) must be
+    /// rejected as `RuntimeDir::Unsafe` rather than silently dereferenced.
+    #[test]
+    fn macos_tmpdir_fallback_rejects_symlink_as_unsafe() {
+        let root = tempfile::tempdir().unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+        let allowed = canonical_root.join("private").join("var").join("folders");
+        let per_user = allowed.join("ab").join("user-t");
+        std::fs::create_dir_all(&per_user).unwrap();
+        std::fs::set_permissions(&per_user, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let var_alias = canonical_root.join("var");
+        std::os::unix::fs::symlink(canonical_root.join("private").join("var"), &var_alias).unwrap();
+        let var_folders = var_alias.join("folders");
+
+        let link = allowed.join("ab").join("link-t");
+        std::os::unix::fs::symlink(&per_user, &link).unwrap();
+
+        assert!(matches!(
+            resolve_macos_tmpdir_fallback(&link, &var_folders, &allowed, uid),
+            RuntimeDir::Unsafe {
+                reason: "is a symlink",
+                ..
+            }
+        ));
+
+        let mut link_with_slash = link.as_os_str().to_os_string();
+        link_with_slash.push("/");
+        assert!(matches!(
+            resolve_macos_tmpdir_fallback(Path::new(&link_with_slash), &var_folders, &allowed, uid),
+            RuntimeDir::Unsafe {
+                reason: "is a symlink",
+                ..
+            }
+        ));
+
+        // A symlink outside the allowed prefix (e.g. `/tmp` -> `/private/tmp`)
+        // is ignored as `Missing`, not treated as an unsafe fallback candidate.
+        let outside_dir = canonical_root.join("private").join("tmp");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_link = canonical_root.join("tmp");
+        std::os::unix::fs::symlink(&outside_dir, &outside_link).unwrap();
+        assert_eq!(
+            resolve_macos_tmpdir_fallback(&outside_link, &var_folders, &allowed, uid),
+            RuntimeDir::Missing
+        );
     }
 
     /// `UnsafeDir` from an unsafe fallback candidate must propagate through

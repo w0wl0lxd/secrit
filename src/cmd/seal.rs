@@ -20,9 +20,14 @@
 //!   `0600`), fsyncing the file and its parent directory, and refusing to
 //!   overwrite an existing file or follow a symlink (T62, exit 3).
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 
 use crate::backend::atomic;
 use crate::backend::sops::{
@@ -33,14 +38,18 @@ use crate::cli::ARGV_VALUE_MESSAGE;
 use crate::config::{Config, ConfigError, Env, Identity, ToolSetting, config_path, home};
 use crate::display::{escape, escape_path};
 use crate::error::Error;
+use crate::lock;
 use crate::name::Name;
+use crate::paths;
 use crate::pin;
 use crate::secret::{InputMode, read_stdin};
+use crate::signals;
 use crate::tools;
 use crate::trust::{self, TrustError};
 
 const MAX_RECIPIENTS_BYTES: u64 = 64 * 1024;
 const FIDO2_HMAC_HRP: &str = "age1fido2-hmac";
+const PLUGIN_PREFIX: &str = "age-plugin-";
 
 /// Arguments to `secrit seal`, after clap.
 #[allow(
@@ -58,10 +67,79 @@ pub struct SealArgs {
     pub extra: Vec<OsString>,
 }
 
+/// Private `0700` temporary directory holding a single symlink to a verified
+/// pinned plugin binary, removed automatically on drop.
+struct TempPluginDir {
+    path: PathBuf,
+}
+
+impl TempPluginDir {
+    fn create(plugin_name: &str, canon_pin_plugin: &Path, env: &Env) -> Result<Self, Error> {
+        let base = plugin_staging_base(env)?;
+        for _ in 0..32 {
+            let mut rnd = [0u8; 8];
+            getrandom::fill(&mut rnd).map_err(|_| {
+                Error::Failed("OS randomness failed while staging plugin dir".into())
+            })?;
+            let dir = base.join(format!("secrit-seal-plugin-{}", lock::hex(&rnd)));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => {
+                    let guard = Self { path: dir };
+                    let link = guard.path.join(format!("{PLUGIN_PREFIX}{plugin_name}"));
+                    std::os::unix::fs::symlink(canon_pin_plugin, &link).map_err(|e| {
+                        Error::Failed(format!("create plugin symlink {}: {e}", escape_path(&link)))
+                    })?;
+                    return Ok(guard);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => {
+                    return Err(Error::Failed(format!(
+                        "create temporary plugin directory {}: {e}",
+                        escape_path(&dir)
+                    )));
+                }
+            }
+        }
+        Err(Error::Failed(
+            "could not allocate a unique temporary plugin directory".into(),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempPluginDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Pick a private or sticky parent directory for staging a single-plugin
+/// symlink directory when the pinned plugin lives in a shared bin directory
+/// (such as `/run/current-system/sw/bin`).
+fn plugin_staging_base(env: &Env) -> Result<PathBuf, Error> {
+    if let Ok(rt) = paths::runtime_dir(env).as_path()
+        && !rt.as_os_str().as_encoded_bytes().contains(&b':')
+    {
+        return Ok(rt.to_path_buf());
+    }
+    let tmp = std::env::temp_dir();
+    if !tmp.as_os_str().as_encoded_bytes().contains(&b':') {
+        return Ok(tmp);
+    }
+    Err(Error::Refused(
+        "cannot create a temporary plugin directory: runtime and temp paths contain ':'".into(),
+    ))
+}
+
 /// Resolved inputs for one `seal` invocation (without reading stdin yet).
 struct SealPlan {
     sops: PathBuf,
     plugin_dir: Option<PathBuf>,
+    /// Keeps any private single-plugin staging directory alive until sops finishes.
+    _staged_plugin_dir: Option<TempPluginDir>,
     recipients: Vec<String>,
     /// Label used for error messages and YAML parse diagnostics.
     out_label: PathBuf,
@@ -111,6 +189,7 @@ pub fn run(
         &plan.out_label,
     );
     drop(value);
+    drop(plan._staged_plugin_dir);
     let ciphertext = ciphertext?;
 
     if let Some(out) = &args.out {
@@ -137,7 +216,8 @@ fn build_plan(
     args: &SealArgs,
     env: &Env,
 ) -> Result<SealPlan, Error> {
-    let config = load_optional_config(config_flag, args.recipients.is_some(), quiet, env)?;
+    let allow_missing_config = args.recipients.is_some() || store_flag.is_some();
+    let config = load_optional_config(config_flag, allow_missing_config, quiet, env)?;
     let sops_setting = config
         .as_ref()
         .map_or(&ToolSetting::Auto, |c| &c.tools.sops);
@@ -151,10 +231,16 @@ fn build_plan(
 
     if let Some(recip_file) = &args.recipients {
         let recipients = read_recipients_file(recip_file, env)?;
-        let plugin_dir = optional_plugin_dir(config.as_ref(), store_flag);
+        let plugin_names = recipient_plugin_names(&recipients);
+        let plugin_dir = if plugin_names.is_empty() {
+            None
+        } else {
+            optional_plugin_dir(config.as_ref(), store_flag)
+        };
         return Ok(SealPlan {
             sops,
             plugin_dir,
+            _staged_plugin_dir: None,
             recipients,
             out_label,
         });
@@ -162,7 +248,8 @@ fn build_plan(
 
     // No `--recipients`: recipients must come from the root-owned pin for the
     // selected store (never from `.sops.yaml` or store metadata).
-    let (store_name, plugin_dir) = resolve_pinned_store_name(config.as_ref(), store_flag)?;
+    let (store_name, configured_dir, configured_plugin_dir) =
+        resolve_pinned_store(config.as_ref(), store_flag)?;
     let pin_set = pin::load_all(&store_name)?;
     let Some(pin) = pin_set.pins.get(&store_name) else {
         return Err(Error::Refused(format!(
@@ -171,34 +258,44 @@ fn build_plan(
             pin::SYSTEM_PIN_FILE
         )));
     };
+    if let Some(cfg_dir) = &configured_dir {
+        verify_configured_store_dir(&store_name, cfg_dir, &pin.dir)?;
+    }
     validate_age_recipients(&pin.recipients, Path::new(pin::SYSTEM_PIN_FILE), env)?;
-    let plugin_dir = plugin_dir.or_else(|| pin.plugin.parent().map(Path::to_path_buf));
+    let (canon_pin_plugin, _pin_id) = pin::check_pinned_plugin_binary(&store_name, &pin.plugin)?;
+    let (plugin_dir, staged_plugin_dir) = resolve_pinned_plugin_dir(
+        &store_name,
+        &pin.plugin,
+        &canon_pin_plugin,
+        &pin.recipients,
+        configured_plugin_dir.as_deref(),
+        env,
+    )?;
     Ok(SealPlan {
         sops,
         plugin_dir,
+        _staged_plugin_dir: staged_plugin_dir,
         recipients: pin.recipients.clone(),
         out_label,
     })
 }
 
-/// Load the user config when present. When `--recipients FILE` is passed and
-/// `--config` is not explicitly given, a missing default config is allowed so
-/// CI and remote producers need no secrit config file at all.
+/// Load the user config when present. When `--recipients FILE` or `--store`
+/// is passed and `--config` is not explicitly given, a missing default config
+/// is allowed so CI producers and pinned hosts need no user config file.
 fn load_optional_config(
     config_flag: Option<&Path>,
-    has_recipients_file: bool,
+    allow_missing_default: bool,
     quiet: bool,
     env: &Env,
 ) -> Result<Option<Config>, Error> {
+    let may_omit = allow_missing_default && config_flag.is_none();
     let (path, source) = match config_path(config_flag, env) {
         Ok(p) => p,
-        Err(ConfigError::NoHome) if has_recipients_file && config_flag.is_none() => {
-            return Ok(None);
-        }
+        Err(ConfigError::NoHome) if may_omit => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if has_recipients_file
-        && config_flag.is_none()
+    if may_omit
         && matches!(
             std::fs::symlink_metadata(&path),
             Err(e) if e.kind() == io::ErrorKind::NotFound
@@ -209,14 +306,12 @@ fn load_optional_config(
     super::note_config_source(&path, source, quiet);
     let h = match home(env) {
         Ok(h) => h,
-        Err(ConfigError::NoHome) if has_recipients_file && config_flag.is_none() => {
-            return Ok(None);
-        }
+        Err(ConfigError::NoHome) if may_omit => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     match Config::load(&path, &h) {
         Ok(c) => Ok(Some(c)),
-        Err(ConfigError::NotFound(_)) if has_recipients_file && config_flag.is_none() => Ok(None),
+        Err(ConfigError::NotFound(_)) if may_omit => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -231,12 +326,13 @@ fn optional_plugin_dir(config: Option<&Config>, store_flag: Option<&str>) -> Opt
     }
 }
 
-/// Pick the store name for root-pin lookup and (if configured) verify that
-/// its config does not conflict with the pin.
-fn resolve_pinned_store_name(
+/// Pick the store name for root-pin lookup and (if configured in user config)
+/// return its configured store directory and plugin directory so callers can
+/// verify they match the root pin.
+fn resolve_pinned_store(
     config: Option<&Config>,
     store_flag: Option<&str>,
-) -> Result<(String, Option<PathBuf>), Error> {
+) -> Result<(String, Option<PathBuf>, Option<PathBuf>), Error> {
     if let Some(cfg) = config {
         let store = cfg.store(store_flag)?;
         let sops = store.require_sops()?;
@@ -244,19 +340,153 @@ fn resolve_pinned_store_name(
             Some(Identity::Plugin { dir, .. }) => Some(dir.clone()),
             _ => sops.keys.age_plugin_dir.clone(),
         };
-        return Ok((store.name.clone(), plugin_dir));
+        return Ok((
+            store.name.clone(),
+            Some(sops.store_dir().to_path_buf()),
+            plugin_dir,
+        ));
     }
     if let Some(name) = store_flag {
-        return Ok((name.to_owned(), None));
+        return Ok((name.to_owned(), None, None));
     }
     Err(Error::Refused(
         "pass --recipients FILE or --store NAME (with a root-owned pin)".into(),
     ))
 }
 
+/// Verify that a store directory configured in user config resolves to the
+/// same `(st_dev, st_ino)` as the root pin's `dir`.
+fn verify_configured_store_dir(
+    store_name: &str,
+    configured_dir: &Path,
+    pinned_dir: &Path,
+) -> Result<(), Error> {
+    let actual_id = pin::dev_ino(configured_dir).ok_or_else(|| {
+        Error::Refused(format!(
+            "cannot stat configured directory {} for pinned store '{}'",
+            escape_path(configured_dir),
+            escape(store_name)
+        ))
+    })?;
+    let pinned_id = pin::dev_ino(pinned_dir).ok_or_else(|| {
+        Error::Refused(format!(
+            "cannot stat pinned directory {} for store '{}'",
+            escape_path(pinned_dir),
+            escape(store_name)
+        ))
+    })?;
+    if actual_id != pinned_id {
+        return Err(Error::Refused(format!(
+            "configured directory {} for store '{}' does not match pinned directory {} (different device/inode)",
+            escape_path(configured_dir),
+            escape(store_name),
+            escape_path(pinned_dir)
+        )));
+    }
+    Ok(())
+}
+
+/// Extract distinct age plugin names from a validated recipient list.
+/// Native X25519 recipients (`age1...` with HRP `"age"`) return nothing;
+/// plugin recipients (`age1<plugin>1...`) yield `<plugin>`.
+fn recipient_plugin_names(recipients: &[String]) -> BTreeSet<String> {
+    let mut plugins = BTreeSet::new();
+    for r in recipients {
+        if let Some(plugin) = recipient_plugin_name(r) {
+            plugins.insert(plugin);
+        }
+    }
+    plugins
+}
+
+fn recipient_plugin_name(recipient: &str) -> Option<String> {
+    let (hrp, _) = bech32_decode(recipient)?;
+    hrp.strip_prefix("age1")
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+}
+
+/// Resolve the `plugin_dir` for a pinned store:
+/// - If no recipient uses an age plugin (all native `age1...`), no plugin
+///   `PATH` is needed (`None`).
+/// - If user config supplies `plugin_dir`, verify via `(st_dev, st_ino)` that
+///   `<plugin_dir>/age-plugin-<plugin>` matches `pin.plugin`.
+/// - Otherwise, if `pin.plugin.parent()` contains only `age-plugin-*` files
+///   and has a matching `age-plugin-<plugin>` entry, use it directly; if it
+///   is a shared bin directory (e.g. `/run/current-system/sw/bin`) containing
+///   other binaries, stage a private `0700` temp directory with a single
+///   symlink `age-plugin-<plugin> -> <canon_pin_plugin>`.
+fn resolve_pinned_plugin_dir(
+    store_name: &str,
+    pin_plugin: &Path,
+    canon_pin_plugin: &Path,
+    recipients: &[String],
+    configured_plugin_dir: Option<&Path>,
+    env: &Env,
+) -> Result<(Option<PathBuf>, Option<TempPluginDir>), Error> {
+    let plugin_names = recipient_plugin_names(recipients);
+    if plugin_names.is_empty() {
+        return Ok((None, None));
+    }
+    if plugin_names.len() > 1 {
+        return Err(Error::Refused(format!(
+            "pinned store '{}' has recipients for multiple age plugins ({}); pin supports one plugin binary",
+            escape(store_name),
+            plugin_names.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let Some(plugin_name) = plugin_names.into_iter().next() else {
+        return Ok((None, None));
+    };
+
+    if let Some(dir) = configured_plugin_dir {
+        pin::check_pinned_plugin_exec(store_name, pin_plugin, dir, &plugin_name)?;
+        return Ok((Some(dir.to_path_buf()), None));
+    }
+
+    if let Some(parent) = pin_plugin.parent()
+        && dir_is_pure_plugin_dir(parent)
+        && pin::check_pinned_plugin_exec(store_name, pin_plugin, parent, &plugin_name).is_ok()
+    {
+        return Ok((Some(parent.to_path_buf()), None));
+    }
+
+    let staged = TempPluginDir::create(&plugin_name, canon_pin_plugin, env)?;
+    let path = staged.path().to_path_buf();
+    Ok((Some(path), Some(staged)))
+}
+
+/// Whether `dir` exists, has no `:` in its path, and contains only
+/// `age-plugin-*` entries (so it can be passed directly as sops's `PATH`).
+fn dir_is_pure_plugin_dir(dir: &Path) -> bool {
+    if dir.as_os_str().as_encoded_bytes().contains(&b':') {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_any = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        has_any = true;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PLUGIN_PREFIX)
+        {
+            return false;
+        }
+    }
+    has_any
+}
+
 /// Read and strictly validate `--recipients FILE`:
 /// - Must pass [`trust::check_file`] (not in a group/world-writable dir,
 ///   owned by this user, root, or the Nix store, regular file).
+/// - Opened with `O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` and re-verified as a
+///   regular file.
 /// - At most [`MAX_RECIPIENTS_BYTES`].
 /// - Non-empty lines after trimming; blank lines and `#` comments ignored.
 /// - Every entry must be a valid age recipient (bech32 `age1...` or
@@ -273,18 +503,31 @@ pub fn read_recipients_file(path: &Path, env: &Env) -> Result<Vec<String>, Error
             escape_path(path)
         )),
     })?;
-    let f = std::fs::File::open(&target).map_err(|e| {
+    let fd = openat(
+        rustix::fs::CWD,
+        &target,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
         Error::Refused(format!(
             "cannot open recipients file {}: {e}",
             escape_path(path)
         ))
     })?;
+    let f = File::from(fd);
     let meta = f.metadata().map_err(|e| {
         Error::Refused(format!(
             "cannot stat recipients file {}: {e}",
             escape_path(path)
         ))
     })?;
+    if !meta.is_file() {
+        return Err(Error::Refused(format!(
+            "refusing recipients file {}: not a regular file",
+            escape_path(path)
+        )));
+    }
     if meta.len() > MAX_RECIPIENTS_BYTES {
         return Err(Error::Refused(format!(
             "recipients file {} is larger than {MAX_RECIPIENTS_BYTES} bytes",
@@ -300,6 +543,12 @@ pub fn read_recipients_file(path: &Path, env: &Env) -> Result<Vec<String>, Error
                 escape_path(path)
             ))
         })?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_RECIPIENTS_BYTES {
+        return Err(Error::Refused(format!(
+            "recipients file {} is larger than {MAX_RECIPIENTS_BYTES} bytes",
+            escape_path(path)
+        )));
+    }
 
     let mut raw = Vec::new();
     for line in text.lines() {
@@ -444,29 +693,63 @@ fn preflight_out(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Write `bytes` to a brand-new file at `path` with `O_CREAT | O_EXCL |
-/// O_NOFOLLOW` (mode `0600`), fsync the file, and fsync the parent directory
-/// (T62). Existing files and symlinks return `Error::Refused` (exit 3).
+/// Write `bytes` to a brand-new file at `path` relative to an already-opened
+/// parent directory fd using `O_CREAT | O_EXCL | O_NOFOLLOW` (mode `0600`),
+/// fsync the file, and fsync the same parent directory fd (T62). Existing
+/// files and symlinks return `Error::Refused` (exit 3), and any write/fsync
+/// failure unlinks the partially written file through the same parent fd.
 fn write_out_exclusive(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if let Err(e) = atomic::create_new_noreplace(path, bytes, 0o600) {
-        if e.kind() == io::ErrorKind::AlreadyExists
-            || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
-        {
-            return Err(Error::Refused(format!(
+    let _critical = signals::Critical::enter();
+    let Some(base) = path.file_name() else {
+        return Err(Error::Refused(format!(
+            "refusing --out {}: path has no file name",
+            escape_path(path)
+        )));
+    };
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir_fd = openat(
+        rustix::fs::CWD,
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        Error::Failed(format!(
+            "open parent directory of --out {}: {e}",
+            escape_path(path)
+        ))
+    })?;
+    let fd = openat(
+        &dir_fd,
+        base,
+        OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::EXIST || e == rustix::io::Errno::LOOP {
+            Error::Refused(format!(
                 "refusing --out {}: file already exists or is a symlink (seal never overwrites)",
                 escape_path(path)
-            )));
+            ))
+        } else {
+            Error::Failed(format!("write --out {}: {e}", escape_path(path)))
         }
+    })?;
+    let mut f = File::from(fd);
+    if let Err(e) = f
+        .write_all(bytes)
+        .and_then(|()| atomic::sync(&f).map_err(io::Error::from))
+    {
+        let _ = unlinkat(&dir_fd, base, AtFlags::empty());
         return Err(Error::Failed(format!(
             "write --out {}: {e}",
             escape_path(path)
         )));
     }
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    atomic::sync_path(parent).map_err(|e| {
+    atomic::sync(&dir_fd).map_err(|e| {
         Error::Failed(format!(
             "fsync parent directory of --out {}: {e}",
             escape_path(path)
@@ -553,5 +836,52 @@ mod tests {
         let err = write_out_exclusive(&link, b"third").unwrap_err();
         assert_eq!(err.exit(), crate::error::Exit::Refused);
         assert!(!dir.path().join("missing.yaml").exists());
+    }
+
+    #[test]
+    fn recipient_plugin_names_distinguishes_native_and_plugin() {
+        let native = vec![SAMPLE_AGE.to_owned()];
+        assert!(recipient_plugin_names(&native).is_empty());
+
+        let mixed = vec![SAMPLE_AGE.to_owned(), FIDO2_V1.to_owned()];
+        let plugins = recipient_plugin_names(&mixed);
+        assert_eq!(plugins.len(), 1);
+        assert!(plugins.contains("fido2-hmac"));
+    }
+
+    #[test]
+    fn temp_plugin_dir_creates_0700_symlink_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fake_plugin = dir.path().join("age-plugin-yubikey");
+        std::fs::write(&fake_plugin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_plugin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let rt = dir.path().to_path_buf();
+        let env = move |k: &str| (k == "XDG_RUNTIME_DIR").then(|| rt.clone().into_os_string());
+
+        let staged_path = {
+            let staged = TempPluginDir::create("yubikey", &fake_plugin, &env).unwrap();
+            let path = staged.path().to_path_buf();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+            let link = path.join("age-plugin-yubikey");
+            assert_eq!(std::fs::read_link(&link).unwrap(), fake_plugin);
+            path
+        };
+        assert!(!staged_path.exists(), "TempPluginDir must clean up on drop");
+    }
+
+    #[test]
+    fn recipients_file_over_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("huge.txt");
+        let len = usize::try_from(MAX_RECIPIENTS_BYTES).unwrap() + 1;
+        std::fs::write(&file, vec![b'#'; len]).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = read_recipients_file(&file, &empty_env).unwrap_err();
+        assert_eq!(err.exit(), crate::error::Exit::Refused);
     }
 }

@@ -154,39 +154,106 @@ struct SealGatedFixture {
     backup_key: PathBuf,
 }
 
+fn setup_plugin_stub(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, String) {
+    let real_plugin = tool(
+        "SECRIT_TEST_AGE_PLUGIN_UNENCRYPTED",
+        "age-plugin-unencrypted",
+    );
+    let plugin_dir = root.join("plugins");
+    let plugin_bin = plugin_dir.join("age-plugin-unencrypted");
+    let plugin_log = root.join("plugin.log");
+    script_at(
+        &plugin_bin,
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
+            sh_quote(&plugin_log),
+            sh_quote(&real_plugin)
+        ),
+    );
+    chmod(&plugin_dir, 0o700);
+
+    let stub_out = Command::new(&real_plugin).env_clear().output().unwrap();
+    assert!(stub_out.status.success(), "age-plugin-unencrypted failed");
+    let stub_text = String::from_utf8(stub_out.stdout).unwrap();
+    let token_recipient = stub_text
+        .lines()
+        .find_map(|l| l.strip_prefix("# recipient: "))
+        .expect("no recipient line in stub")
+        .to_owned();
+    let stub = root.join("keys").join("vault.identity");
+    std::fs::write(&stub, &stub_text).unwrap();
+    chmod(&stub, 0o600);
+    (plugin_dir, plugin_bin, plugin_log, stub, token_recipient)
+}
+
+fn write_pin_file(
+    pin_dir: &Path,
+    store_name: &str,
+    vault_dir: &Path,
+    plugin_bin: &Path,
+    verify_key: &str,
+    recips: &[&str],
+) {
+    let recips_toml = recips
+        .iter()
+        .map(|r| format!("\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let pin_body = format!(
+        "dir = \"{}\"\nrecipients = [{recips_toml}]\nplugin = \"{}\"\nmin_level = \"touch\"\nmanifest_verify_key = \"{verify_key}\"\n",
+        vault_dir.display(),
+        plugin_bin.display(),
+    );
+    let pin_file = pin_dir.join(format!("{store_name}.toml"));
+    std::fs::write(&pin_file, pin_body).unwrap();
+    chmod(&pin_file, 0o644);
+}
+
+fn write_vault_config(
+    env: &TestEnv,
+    vault_dir: &Path,
+    stub: &Path,
+    plugin_dir: &Path,
+    sign_key: &Path,
+    ssh_keygen_wrap: &Path,
+) {
+    let cfg = format!(
+        "default_store = \"vault\"\n\n\
+         [stores.vault]\n\
+         backend = \"sops\"\n\
+         format = \"yaml-dir\"\n\
+         dir = \"{}\"\n\n\
+         [stores.vault.identity]\n\
+         kind = \"plugin\"\n\
+         stub = \"{}\"\n\
+         plugin_dir = \"{}\"\n\
+         level = \"touch\"\n\
+         manifest_sign_key = \"{}\"\n\n\
+         [tools]\n\
+         sops = \"{}\"\n\
+         age_keygen = \"{}\"\n\
+         ssh_keygen = \"{}\"\n\n\
+         [lock]\n\
+         timeout_secs = 30\n",
+        vault_dir.display(),
+        stub.display(),
+        plugin_dir.display(),
+        sign_key.display(),
+        env.sops.display(),
+        env.age_keygen.display(),
+        ssh_keygen_wrap.display(),
+    );
+    std::fs::create_dir_all(env.config_file.parent().unwrap()).unwrap();
+    std::fs::write(&env.config_file, cfg).unwrap();
+    chmod(&env.config_file, 0o600);
+}
+
 impl SealGatedFixture {
     fn new() -> Self {
         let env = TestEnv::new();
         let root = env.root.path();
 
-        let real_plugin = tool(
-            "SECRIT_TEST_AGE_PLUGIN_UNENCRYPTED",
-            "age-plugin-unencrypted",
-        );
-        let plugin_dir = root.join("plugins");
-        let plugin_bin = plugin_dir.join("age-plugin-unencrypted");
-        let plugin_log = root.join("plugin.log");
-        script_at(
-            &plugin_bin,
-            &format!(
-                "printf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"",
-                sh_quote(&plugin_log),
-                sh_quote(&real_plugin)
-            ),
-        );
-        chmod(&plugin_dir, 0o700);
-
-        let stub_out = Command::new(&real_plugin).env_clear().output().unwrap();
-        assert!(stub_out.status.success(), "age-plugin-unencrypted failed");
-        let stub_text = String::from_utf8(stub_out.stdout).unwrap();
-        let token_recipient = stub_text
-            .lines()
-            .find_map(|l| l.strip_prefix("# recipient: "))
-            .expect("no recipient line in stub")
-            .to_owned();
-        let stub = root.join("keys").join("vault.identity");
-        std::fs::write(&stub, &stub_text).unwrap();
-        chmod(&stub, 0o600);
+        let (plugin_dir, plugin_bin, plugin_log, stub, token_recipient) = setup_plugin_stub(root);
 
         let host_key = root.join("keys").join("host.txt");
         let backup_key = root.join("keys").join("backup.txt");
@@ -214,55 +281,26 @@ impl SealGatedFixture {
         let pin_dir = root.join("pins");
         std::fs::create_dir(&pin_dir).unwrap();
         chmod(&pin_dir, 0o755);
-
-        let recips = [
-            token_recipient.as_str(),
-            host_recipient.as_str(),
-            backup_recipient.as_str(),
-        ];
-        let recips_toml = recips
-            .iter()
-            .map(|r| format!("\"{r}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let pin_body = format!(
-            "dir = \"{}\"\nrecipients = [{recips_toml}]\nplugin = \"{}\"\nmin_level = \"touch\"\nmanifest_verify_key = \"{verify_key}\"\n",
-            vault_dir.display(),
-            plugin_bin.display(),
+        write_pin_file(
+            &pin_dir,
+            "vault",
+            &vault_dir,
+            &plugin_bin,
+            &verify_key,
+            &[
+                token_recipient.as_str(),
+                host_recipient.as_str(),
+                backup_recipient.as_str(),
+            ],
         );
-        let pin_file = pin_dir.join("vault.toml");
-        std::fs::write(&pin_file, pin_body).unwrap();
-        chmod(&pin_file, 0o644);
-
-        let cfg = format!(
-            "default_store = \"vault\"\n\n\
-             [stores.vault]\n\
-             backend = \"sops\"\n\
-             format = \"yaml-dir\"\n\
-             dir = \"{}\"\n\n\
-             [stores.vault.identity]\n\
-             kind = \"plugin\"\n\
-             stub = \"{}\"\n\
-             plugin_dir = \"{}\"\n\
-             level = \"touch\"\n\
-             manifest_sign_key = \"{}\"\n\n\
-             [tools]\n\
-             sops = \"{}\"\n\
-             age_keygen = \"{}\"\n\
-             ssh_keygen = \"{}\"\n\n\
-             [lock]\n\
-             timeout_secs = 30\n",
-            vault_dir.display(),
-            stub.display(),
-            plugin_dir.display(),
-            sign_key.display(),
-            env.sops.display(),
-            env.age_keygen.display(),
-            ssh_keygen_wrap.display(),
+        write_vault_config(
+            &env,
+            &vault_dir,
+            &stub,
+            &plugin_dir,
+            &sign_key,
+            &ssh_keygen_wrap,
         );
-        std::fs::create_dir_all(env.config_file.parent().unwrap()).unwrap();
-        std::fs::write(&env.config_file, cfg).unwrap();
-        chmod(&env.config_file, 0o600);
 
         let f = Self {
             env,
@@ -610,4 +648,170 @@ fn sealed_file_in_gated_store_requires_sign_before_get() {
     );
     assert_eq!(got, b"from-ci-pipeline");
     assert_eq!(f.unwraps(), 1, "get after sign takes 1 unwrap");
+}
+
+/// On a pinned host with no user secrit config file, `secrit seal NAME --store vault`
+/// succeeds using the root-owned pin directly—including when the pinned plugin
+/// lives in a shared bin directory containing non-`age-plugin-*` files (which
+/// triggers private `0700` temp-dir staging with a single plugin symlink).
+#[test]
+fn seal_with_store_pin_works_without_user_config_and_stages_shared_plugin_dir() {
+    let f = SealGatedFixture::new();
+    let root = f.env.root.path();
+
+    // Put the pinned plugin into a shared bin dir containing another unrelated
+    // binary (simulating `/run/current-system/sw/bin`).
+    let shared_bin = root.join("shared-bin");
+    std::fs::create_dir(&shared_bin).unwrap();
+    chmod(&shared_bin, 0o755);
+    let real_plugin = tool(
+        "SECRIT_TEST_AGE_PLUGIN_UNENCRYPTED",
+        "age-plugin-unencrypted",
+    );
+    let shared_plugin = shared_bin.join("age-plugin-unencrypted");
+    script_at(
+        &shared_plugin,
+        &format!("exec {} \"$@\"", sh_quote(&real_plugin)),
+    );
+    chmod(&shared_plugin, 0o755);
+    let unrelated = shared_bin.join("other-tool");
+    script_at(&unrelated, "exit 0");
+    chmod(&unrelated, 0o755);
+
+    let shared_pin_dir = root.join("pins-shared");
+    std::fs::create_dir(&shared_pin_dir).unwrap();
+    chmod(&shared_pin_dir, 0o755);
+    let sign_key = root.join("keys").join("shared_ed25519");
+    let verify_key = f.env.ssh_key(&sign_key, None);
+    let want_recips = [
+        f.token_recipient.as_str(),
+        f.host_recipient.as_str(),
+        f.backup_recipient.as_str(),
+    ];
+    write_pin_file(
+        &shared_pin_dir,
+        "vault",
+        &f.vault_dir,
+        &shared_plugin,
+        &verify_key,
+        &want_recips,
+    );
+
+    let runtime = root.join("rt");
+    std::fs::create_dir(&runtime).unwrap();
+    chmod(&runtime, 0o700);
+
+    let mut cmd = Command::new(BIN);
+    cmd.env_clear()
+        .env("HOME", root.join("no-config-home"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env("PATH", f.env.sops.parent().unwrap())
+        .env("SECRIT_TEST_PIN_DIR", &shared_pin_dir)
+        .env("SECRIT_TEST_ALLOW_USER_PIN", "1")
+        .env("CLAUDECODE", "1")
+        .env("SECRIT_TEST_ANCESTOR_STOP", std::process::id().to_string())
+        .current_dir(root);
+
+    let out = run_cmd(
+        no_tty(&cmd),
+        ["seal", "pinned_no_cfg", "--store", "vault"],
+        Some(b"configless-secret\n"),
+    );
+    assert_eq!(
+        code(&out),
+        0,
+        "configless pinned seal failed: {}",
+        stderr(&out)
+    );
+    assert_absent(&out, "configless-secret");
+    assert_sealed_yaml(&out.stdout, "pinned_no_cfg", &want_recips);
+
+    let plain = sops_decrypt_key(&f.env.sops, &f.host_key, &out.stdout, "pinned_no_cfg");
+    assert_eq!(plain, b"configless-secret");
+
+    // Staged plugin temp directory must have been cleaned up on Drop.
+    let leftover: Vec<_> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "temp plugin dir was not cleaned up: {leftover:?}"
+    );
+}
+
+/// Pin mode refuses a user-configured `plugin_dir` whose plugin binary does
+/// not match the root pin's `(st_dev, st_ino)` AND refuses a user-configured
+/// store `dir` whose `(st_dev, st_ino)` does not match `pin.dir` (both exit 3).
+#[test]
+fn seal_pin_mode_refuses_mismatched_plugin_dir_and_store_dir() {
+    let f = SealGatedFixture::new();
+    let root = f.env.root.path();
+
+    // 1. Mismatched `plugin_dir` in user config -> exit 3.
+    let decoy_plugins = root.join("decoy-plugins");
+    std::fs::create_dir(&decoy_plugins).unwrap();
+    chmod(&decoy_plugins, 0o700);
+    let decoy_bin = decoy_plugins.join("age-plugin-unencrypted");
+    script_at(&decoy_bin, "exit 0");
+
+    let bad_plugin_cfg = root.join("bad-plugin-config.toml");
+    let orig_cfg = std::fs::read_to_string(&f.env.config_file).unwrap();
+    let mutated_plugin_cfg = orig_cfg.replace(
+        &root.join("plugins").display().to_string(),
+        &decoy_plugins.display().to_string(),
+    );
+    std::fs::write(&bad_plugin_cfg, mutated_plugin_cfg).unwrap();
+    chmod(&bad_plugin_cfg, 0o600);
+
+    let out = run_cmd(
+        f.seal_cmd_headless_agent(),
+        [
+            "--config",
+            bad_plugin_cfg.to_str().unwrap(),
+            "seal",
+            "tok",
+            "--store",
+            "vault",
+        ],
+        Some(b"secret"),
+    );
+    assert_eq!(
+        code(&out),
+        3,
+        "mismatched plugin_dir must be refused: {}",
+        stderr(&out)
+    );
+
+    // 2. Mismatched store `dir` in user config -> exit 3.
+    let decoy_vault = root.join("decoy-vault");
+    std::fs::create_dir(&decoy_vault).unwrap();
+    chmod(&decoy_vault, 0o700);
+
+    let bad_dir_cfg = root.join("bad-dir-config.toml");
+    let mutated_dir_cfg = orig_cfg.replace(
+        &format!("dir = \"{}\"", f.vault_dir.display()),
+        &format!("dir = \"{}\"", decoy_vault.display()),
+    );
+    std::fs::write(&bad_dir_cfg, mutated_dir_cfg).unwrap();
+    chmod(&bad_dir_cfg, 0o600);
+
+    let out = run_cmd(
+        f.seal_cmd_headless_agent(),
+        [
+            "--config",
+            bad_dir_cfg.to_str().unwrap(),
+            "seal",
+            "tok",
+            "--store",
+            "vault",
+        ],
+        Some(b"secret"),
+    );
+    assert_eq!(
+        code(&out),
+        3,
+        "mismatched store dir must be refused: {}",
+        stderr(&out)
+    );
 }

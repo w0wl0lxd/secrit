@@ -88,6 +88,67 @@ fn render_with(value: &[u8], emit: &mut dyn FnMut(&[u8])) -> bool {
     escaped
 }
 
+/// Whether `value` is binary for the reveal screen (v0.2 plan 7.3): not
+/// valid UTF-8, or holds a NUL byte or control character other than tab,
+/// newline and `\r\n`. A binary value is shown as base64 rather than as
+/// escaped text.
+#[must_use]
+pub fn is_binary_value(value: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(value) else {
+        return true;
+    };
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' | '\n' => {}
+            '\r' if chars.peek() == Some(&'\n') => {}
+            c if c.is_control() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Encode `value` as standard padded base64 into a [`Zeroizing`] buffer
+/// sized once, wrapped every 76 bytes with `\r\n` for raw-mode terminal
+/// display (v0.2 plan 7.3).
+#[must_use]
+pub fn render_binary_base64(value: &[u8]) -> Zeroizing<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const WRAP: usize = 76;
+    let encoded_len = value.len().div_ceil(3) * 4;
+    let lines = encoded_len.saturating_sub(1) / WRAP;
+    let mut out = Zeroizing::new(Vec::with_capacity(encoded_len + lines * 2));
+    let mut col = 0usize;
+    let mut push = |b: u8| {
+        if col == WRAP {
+            out.extend_from_slice(b"\r\n");
+            col = 0;
+        }
+        out.push(b);
+        col += 1;
+    };
+    for chunk in value.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        push(TABLE[((n >> 18) & 0x3f) as usize]);
+        push(TABLE[((n >> 12) & 0x3f) as usize]);
+        if chunk.len() > 1 {
+            push(TABLE[((n >> 6) & 0x3f) as usize]);
+        } else {
+            push(b'=');
+        }
+        if chunk.len() > 2 {
+            push(TABLE[(n & 0x3f) as usize]);
+        } else {
+            push(b'=');
+        }
+    }
+    out
+}
+
 /// The terminal form of a secret value, in a buffer sized exactly once (two
 /// passes), so it never reallocates and leaves no unwiped copy behind.
 #[must_use]
@@ -143,5 +204,33 @@ mod tests {
             out.as_slice() == "pässwörd 123".as_bytes(),
             "plain text changed"
         );
+    }
+
+    #[test]
+    fn binary_base64_matches_rfc4648_and_wraps() {
+        assert_eq!(render_binary_base64(b"").as_slice(), b"");
+        assert_eq!(render_binary_base64(b"f").as_slice(), b"Zg==");
+        assert_eq!(render_binary_base64(b"fo").as_slice(), b"Zm8=");
+        assert_eq!(render_binary_base64(b"foo").as_slice(), b"Zm9v");
+        assert_eq!(
+            render_binary_base64(&[0x00, 0x01, 0xfe, 0xff]).as_slice(),
+            b"AAH+/w=="
+        );
+        // 57 bytes encode to exactly 76 base64 chars (1 line, no CRLF).
+        let exact = render_binary_base64(&[0x42u8; 57]);
+        assert_eq!(exact.len(), 76);
+        assert!(!exact.windows(2).any(|w| w == b"\r\n"));
+        assert_eq!(exact.capacity(), exact.len());
+        // 58 bytes encode to 80 base64 chars -> 76 + "\r\n" + 4.
+        let wrapped = render_binary_base64(&[0x42u8; 58]);
+        assert_eq!(wrapped.len(), 82);
+        assert_eq!(&wrapped[76..78], b"\r\n");
+        assert_eq!(wrapped.capacity(), wrapped.len());
+
+        assert!(is_binary_value(&[0x00, 0x01]));
+        assert!(is_binary_value(&[0xff, 0xfe]));
+        assert!(is_binary_value(b"abc\x00def"));
+        assert!(!is_binary_value(b"hello\tworld\nline2\r\n"));
+        assert!(!is_binary_value("pässwörd".as_bytes()));
     }
 }

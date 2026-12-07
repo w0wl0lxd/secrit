@@ -2,7 +2,7 @@
 
 use super::rm::NO_BACKUP;
 use super::{Ctx, Gated, StoreArgs};
-use crate::backend::{BackendError, PutMode, WireSource};
+use crate::backend::{BackendError, PutMode, ValueKind, WireSource};
 use crate::cli::ARGV_VALUE_MESSAGE;
 use crate::display::escape_path;
 use crate::error::Error;
@@ -24,10 +24,17 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
     } else {
         PutMode::CreateOnly
     };
-    // Check before the prompt (the name is free, and the file's rules would
-    // encrypt it), so nobody types a value that will be refused. The write
-    // protocol checks again under the lock.
-    ctx.backend.check_put(name, put_mode)?;
+    let value_kind = if args.binary {
+        ValueKind::Binary
+    } else {
+        ValueKind::Text
+    };
+    // Check before the prompt (the name is free, the store accepts the
+    // value kind, and the file's rules would encrypt it), so nobody types a
+    // value that will be refused. The write protocol checks again under the
+    // lock.
+    ctx.backend.check_put(name, put_mode, value_kind)?;
+    let create_recipients = ctx.backend.create_recipients();
     // On a backend with no backup, a replace of a name that exists needs a
     // confirmation (T55, Q37). The check runs before the gate, so the gate
     // question can say that the old value is lost.
@@ -37,7 +44,8 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
     // The write gate comes after the checks and before the value (PLAN-v0.2
     // 4.2, step 1), so nobody types a value that the gate then refuses.
     // Under an agent the typed name replaces the y/N question of T55, and
-    // `--yes` does not skip it (4.2, step 6).
+    // `--yes` does not skip it (4.2, step 6). For a create in a binary
+    // store, the prompt lists the recipients from `.sops.yaml` (4.2, 6.1.4).
     let gated = super::write_gate(
         |agent| {
             let skip = if args.yes {
@@ -50,8 +58,12 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
             } else {
                 String::new()
             };
+            let recips = match &create_recipients {
+                Some(r) if !r.is_empty() => format!(" Recipients: {}.", r.join(", ")),
+                _ => String::new(),
+            };
             format!(
-                "{skip}an agent runs secrit ({agent}).{note} To store '{name}' in {}, type the name: ",
+                "{skip}an agent runs secrit ({agent}).{note}{recips} To store '{name}' in {}, type the name: ",
                 ctx.backend.location()
             )
         },
@@ -77,6 +89,7 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
     let mode = InputMode {
         multiline: args.multiline || args.raw,
         raw: args.raw,
+        binary: args.binary,
     };
     let value = read_value(name, mode)?;
     let written = ctx.backend.put(name, &value, write_mode);

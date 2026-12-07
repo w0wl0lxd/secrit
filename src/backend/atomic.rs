@@ -100,10 +100,17 @@ impl std::fmt::Debug for Snapshot {
 }
 
 impl Snapshot {
+    /// The file's permission mode bits (`0o7777`).
+    #[must_use]
+    pub fn mode(&self) -> RawMode {
+        self.mode
+    }
+
     /// The same file, content, mtime and mode (PLAN 8.1, steps 5 and 11). A
     /// chmod between the snapshot and the rename would otherwise be lost by
     /// the `fchmod` of the copy (R12).
-    fn same_as(&self, other: &Snapshot) -> bool {
+    #[must_use]
+    pub fn same_as(&self, other: &Snapshot) -> bool {
         (
             self.dev, self.ino, self.size, self.mtime, self.mode, self.hash,
         ) == (
@@ -202,6 +209,12 @@ impl FileStore {
     pub fn check_dir(&self) -> Result<(), BackendError> {
         let dir = self.open_dir()?;
         self.check_dir_fd(&dir).map(|_| ())
+    }
+
+    /// Read the store file through an already-open directory descriptor.
+    /// `strict` adds the write-path checks of the file (owner, mode, one link).
+    pub fn read_in(&self, dir: &OwnedFd, strict: bool) -> Result<Snapshot, BackendError> {
+        self.snapshot(dir, strict)
     }
 
     /// Read the store file. `strict` adds the write-path checks of the file

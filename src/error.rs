@@ -68,6 +68,7 @@ impl Error {
             Error::Usage(_) => Exit::Usage,
             Error::Refused(_)
             | Error::Name(_)
+            | Error::Input(InputError::BinaryNeedsPipe)
             | Error::Config(ConfigError::Unsafe { .. })
             | Error::Tool(ToolError::Unsafe { .. } | ToolError::Shim { .. }) => Exit::Refused,
             Error::Interrupted | Error::InitInterrupted | Error::Input(InputError::Interrupted) => {

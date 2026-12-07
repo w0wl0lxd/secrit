@@ -6,6 +6,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -1275,4 +1276,442 @@ fn an_empty_ini_value_does_not_block_a_write() {
     assert_eq!(env.ls(), ["s/C", "s/E"]);
     assert_ini_value(env, "s/C", "new value");
     assert_ini_value(env, "s/E", "");
+}
+
+// ===========================================================================
+// v0.2 Slice S9: Binary values, binary store, and yaml-dir per-name store
+// ===========================================================================
+
+/// Helper: configure `env` as a per-name `binary` directory store under
+/// `store/blobs` with a matching `.sops.yaml` creation rule.
+fn setup_binary_dir(env: &TestEnv) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env.root.path().join("store").join("blobs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        &env.sops_config,
+        format!(
+            "creation_rules:\n  - path_regex: '(^|/)blobs/[^/]+\\.bin$'\n    age: {}\n",
+            env.recipients.join(",")
+        ),
+    )
+    .unwrap();
+    let section = format!(
+        "backend = \"sops\"\nformat = \"binary\"\ndir = \"{}\"\nsops_config = \"{}\"\nage_key_file = \"{}\"\n",
+        dir.display(),
+        env.sops_config.display(),
+        env.key_file.display()
+    );
+    env.write_store_config(&section, &format!("sops = \"{}\"", env.sops.display()), 120);
+    dir
+}
+
+/// Helper: configure `env` as a per-name `yaml-dir` store under `store/vault`.
+fn setup_yaml_dir(env: &TestEnv, with_sops_config: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = env.root.path().join("store").join("vault");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_line = if with_sops_config {
+        std::fs::write(
+            &env.sops_config,
+            format!(
+                "creation_rules:\n  - path_regex: '(^|/)vault/[^/]+\\.yaml$'\n    age: {}\n",
+                env.recipients.join(",")
+            ),
+        )
+        .unwrap();
+        format!("sops_config = \"{}\"\n", env.sops_config.display())
+    } else {
+        let _ = std::fs::remove_file(&env.sops_config);
+        String::new()
+    };
+    let section = format!(
+        "backend = \"sops\"\nformat = \"yaml-dir\"\ndir = \"{}\"\n{cfg_line}age_key_file = \"{}\"\n",
+        dir.display(),
+        env.key_file.display()
+    );
+    env.write_store_config(&section, &format!("sops = \"{}\"", env.sops.display()), 120);
+    dir
+}
+
+/// Decrypt a binary sops file directly with `sops decrypt --input-type
+/// binary --output-type binary` (acceptance criterion for S9).
+fn decrypt_binary_file(env: &TestEnv, path: &Path) -> Vec<u8> {
+    let out = env
+        .sops_cmd()
+        .args([
+            "decrypt",
+            "--input-type",
+            "binary",
+            "--output-type",
+            "binary",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sops binary decrypt failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// S9: exactly 65 536 random-looking bytes containing NUL bytes round-trip
+/// byte-exact through a binary store, passing the per-step encrypt cap,
+/// `get --stdout` returns the exact bytes, and `sops decrypt --input-type
+/// binary --output-type binary` decrypts the file directly.
+#[test]
+fn binary_store_round_trips_65536_bytes_with_nul() {
+    use std::ffi::OsStr;
+    let env = TestEnv::new();
+    let dir = setup_binary_dir(&env);
+
+    // Deterministic 65 536-byte payload covering all byte values 0x00..=0xff
+    // including NUL and invalid UTF-8 sequences.
+    let payload: Vec<u8> = (0..65_536usize)
+        .map(|i| u8::try_from((i.wrapping_mul(251) ^ (i >> 8)) & 0xff).unwrap())
+        .collect();
+    assert!(payload.contains(&0));
+    assert!(std::str::from_utf8(&payload).is_err());
+
+    let out = env.run(["store", "--binary", "blob64k"], Some(&payload));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let entry_path = dir.join("blob64k.bin");
+    assert!(entry_path.is_file());
+    assert_eq!(env.ls(), ["blob64k"]);
+
+    // Verify with real `sops decrypt --input-type binary --output-type binary`.
+    let decrypted = decrypt_binary_file(&env, &entry_path);
+    assert_eq!(decrypted.len(), payload.len());
+    assert!(decrypted == payload, "sops decrypt output differs");
+
+    // Verify one-time recipient was stripped: only the configured recipients remain.
+    let parsed: Value = serde_json::from_slice(&std::fs::read(&entry_path).unwrap()).unwrap();
+    let mut recips: Vec<String> = parsed["sops"]["age"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["recipient"].as_str().unwrap().to_owned())
+        .collect();
+    recips.sort();
+    let mut want_recips = env.recipients.clone();
+    want_recips.sort();
+    assert_eq!(recips, want_recips);
+
+    // Verify `secrit get --stdout` writes exact 65 536 bytes.
+    let dest = env.root.path().join("got64k.bin");
+    let inner = "umask 077; \"$B\" get blob64k --stdout > \"$OUT\"";
+    let out = env.under_script_env(
+        inner,
+        &[("B", OsStr::new(common::BIN)), ("OUT", dest.as_os_str())],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let got = std::fs::read(&dest).unwrap();
+    assert_eq!(got.len(), payload.len());
+    assert!(got == payload, "get --stdout output differs");
+
+    // 65 537 bytes must be refused as too large.
+    let over = vec![0u8; 65_537];
+    let out = env.run(["store", "--binary", "toobig"], Some(&over));
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stderr(&out).contains("larger than"), "{}", stderr(&out));
+
+    // Nested names are refused on a binary store (exit 3).
+    let out = env.run(["store", "--binary", "a/b"], Some(b"\x00\x01"));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+
+    // Remove backs up and unlinks.
+    let out = env.run(["rm", "blob64k", "--yes"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!entry_path.exists());
+    assert_eq!(env.ls(), Vec::<String>::new());
+    assert_eq!(env.backups().len(), 1);
+}
+
+/// S9 (Q22): `--binary` on a YAML store exits 3 and points to a binary store.
+#[test]
+fn binary_flag_is_refused_on_a_yaml_store() {
+    let f = SopsFixture::new();
+    let env = f.env();
+    let out = env.run(["store", "--binary", "blob"], Some(&[0x00, 0xff, 0x01]));
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("binary"), "{err}");
+    assert_eq!(env.ls(), Vec::<String>::new());
+}
+
+/// S9 (T53): on a binary store, `store --replace` with changed `.sops.yaml`
+/// recipients is refused (exit 3) and tells the user to run `sops updatekeys`.
+/// Also verifies that a create requires a `.sops.yaml` rule.
+#[test]
+fn binary_store_replace_refuses_changed_recipients_and_create_needs_rule() {
+    let env = TestEnv::new();
+    let dir = setup_binary_dir(&env);
+
+    // Create succeeds with the initial rule (2 recipients).
+    let out = env.run(["store", "--binary", "key"], Some(&[0x00, 0x42, 0xff]));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let before = std::fs::read(dir.join("key.bin")).unwrap();
+
+    // Change `.sops.yaml` to only the first recipient -> replace refused (T53).
+    std::fs::write(
+        &env.sops_config,
+        format!(
+            "creation_rules:\n  - path_regex: '(^|/)blobs/[^/]+\\.bin$'\n    age: {}\n",
+            env.recipients[0]
+        ),
+    )
+    .unwrap();
+    let out = env.run(
+        ["store", "--binary", "--replace", "key"],
+        Some(&[0x01, 0x02, 0x03]),
+    );
+    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("sops updatekeys"), "{err}");
+    assert_eq!(std::fs::read(dir.join("key.bin")).unwrap(), before);
+
+    // Remove the rule completely -> create fails because create needs a rule.
+    std::fs::write(
+        &env.sops_config,
+        format!(
+            "creation_rules:\n  - path_regex: 'unrelated\\.yaml$'\n    age: {}\n",
+            env.recipients[0]
+        ),
+    )
+    .unwrap();
+    let out = env.run(["store", "--binary", "other"], Some(&[0xaa, 0xbb]));
+    assert_ne!(code(&out), 0, "create without rule must fail");
+    assert!(!dir.join("other.bin").exists());
+}
+
+/// S9 (4.2, 6.1.4): the write-gate prompt for a create in a binary store
+/// lists the recipients decided by `.sops.yaml`.
+#[test]
+fn binary_store_write_gate_prompt_lists_recipients() {
+    let env = TestEnv::new();
+    let dir = setup_binary_dir(&env);
+    let mut cmd = env.gate_cmd();
+    cmd.env("CLAUDECODE", "1");
+    let inner = format!(
+        "printf '\\000\\001binary' | '{}' store --binary gated",
+        common::BIN
+    );
+    let out = env.under_script_answer(&cmd, &inner, b"type the name: ", b"gated\n");
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        stderr(&out)
+    );
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("Recipients:"), "{shown}");
+    for r in &env.recipients {
+        assert!(shown.contains(r), "prompt missing recipient {r}: {shown}");
+    }
+    assert!(dir.join("gated.bin").is_file());
+    assert_eq!(
+        decrypt_binary_file(&env, &dir.join("gated.bin")),
+        b"\x00\x01binary"
+    );
+}
+
+/// S9 (7.3): `secrit get` reveal on a binary value shows `NAME (N bytes,
+/// binary)` and its base64 text on the alternate screen, and leaves no
+/// raw binary bytes.
+#[test]
+fn binary_reveal_shows_base64_and_byte_count_under_script() {
+    let env = TestEnv::new();
+    let _dir = setup_binary_dir(&env);
+    let payload = b"\x00\x01\xfe\xffhello\x00";
+    // base64("\x00\x01\xfe\xffhello\x00") == "AAH+/2hlbGxvAA=="
+    let out = env.run(["store", "--binary", "binrev"], Some(payload));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    let out = env.under_script_with(&format!("'{}' get binrev", common::BIN), b"k");
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(code(&out), 0, "{shown}");
+    assert!(shown.contains("binrev (10 bytes, binary)"), "{shown}");
+    assert!(shown.contains("AAH+/2hlbGxvAA=="), "{shown}");
+    assert!(out.stdout.windows(8).any(|w| w == b"\x1b[?1049h"));
+    assert!(out.stdout.windows(8).any(|w| w == b"\x1b[?1049l"));
+}
+
+/// S9 (6.1.6): `yaml-dir` round trip, one-time stanza removed, T67
+/// mismatched YAML key refused before sops runs, T76 `store --replace`
+/// produces fresh key stanzas (`enc` values differ), stray files are
+/// ignored by `ls` and flagged by `doctor`, and `wire` prints
+/// `sopsFile = ./vault/NAME.yaml;` with `format = "yaml"`.
+#[test]
+fn yaml_dir_round_trip_name_binding_fresh_stanzas_and_wire() {
+    use std::ffi::OsStr;
+    let env = TestEnv::new();
+    let dir = setup_yaml_dir(&env, true);
+
+    // Put a stray file in the store dir: `ls` must ignore it, `doctor` warns.
+    std::fs::write(dir.join("README.txt"), "stray").unwrap();
+    std::fs::write(dir.join(".hidden.yaml"), "not a name").unwrap();
+
+    // Round trip create + ls + get --stdout.
+    let out = env.store_value("api_key", b"secret-v1");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(env.ls(), ["api_key"]);
+
+    let entry = dir.join("api_key.yaml");
+    assert!(entry.is_file());
+
+    // One-time recipient stanza must be absent from the final file.
+    let text1 = std::fs::read_to_string(&entry).unwrap();
+    let doc1: Value = serde_saphyr::from_str(&text1).unwrap();
+    let age1 = doc1["sops"]["age"].as_array().unwrap();
+    let mut recips1: Vec<String> = age1
+        .iter()
+        .map(|a| a["recipient"].as_str().unwrap().to_owned())
+        .collect();
+    recips1.sort();
+    let mut want_recips = env.recipients.clone();
+    want_recips.sort();
+    assert_eq!(recips1, want_recips, "one-time recipient leaked:\n{text1}");
+    let encs1: Vec<String> = age1
+        .iter()
+        .map(|a| a["enc"].as_str().unwrap().to_owned())
+        .collect();
+
+    // `get --stdout` reads back exact value.
+    let dest = env.root.path().join("yd.out");
+    let out = env.under_script_env(
+        "umask 077; \"$B\" get api_key --stdout > \"$OUT\"",
+        &[("B", OsStr::new(common::BIN)), ("OUT", dest.as_os_str())],
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"secret-v1");
+
+    // T76: `store --replace` creates a brand-new sops file with fresh data
+    // key and fresh `enc` stanzas (never in-place `sops set`).
+    let out = env.run(["store", "--replace", "api_key"], Some(b"secret-v2"));
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text2 = std::fs::read_to_string(&entry).unwrap();
+    let doc2: Value = serde_saphyr::from_str(&text2).unwrap();
+    let age2 = doc2["sops"]["age"].as_array().unwrap();
+    let encs2: Vec<String> = age2
+        .iter()
+        .map(|a| a["enc"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(encs2.len(), encs1.len());
+    for (e1, e2) in encs1.iter().zip(encs2.iter()) {
+        assert_ne!(e1, e2, "T76: store --replace reused an old key stanza");
+    }
+    assert_eq!(env.backups().len(), 1);
+
+    // `wire` prints `sopsFile = ./vault/api_key.yaml;` and `format = "yaml"`.
+    // Create a git root + flake.nix in `store/` so flake-relative path is used.
+    std::fs::create_dir(env.root.path().join("store").join(".git")).unwrap();
+    std::fs::write(env.root.path().join("store").join("flake.nix"), "{}\n").unwrap();
+    let out = env.run(["wire", "api_key", "--owner", "alice"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let wire_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        wire_out.contains("sopsFile = ./vault/api_key.yaml;"),
+        "{wire_out}"
+    );
+    assert!(wire_out.contains("format = \"yaml\";"), "{wire_out}");
+    assert!(wire_out.contains("owner = \"alice\";"), "{wire_out}");
+
+    // T67: rename `api_key.yaml` to `other.yaml` (YAML key is still
+    // `api_key`, mismatching the file name `other`). secrit must refuse it
+    // with exit 3 BEFORE running sops at all!
+    std::fs::copy(&entry, dir.join("other.yaml")).unwrap();
+    let log = env.root.path().join("sops-t67.log");
+    let wrapper = env.script(
+        "sops-t67-spy",
+        &format!(
+            "printf 'RAN\\n' >> {}\nexec {} \"$@\"",
+            common::sh_quote(&log),
+            common::sh_quote(&env.sops)
+        ),
+    );
+    let section = format!(
+        "backend = \"sops\"\nformat = \"yaml-dir\"\ndir = \"{}\"\nsops_config = \"{}\"\nage_key_file = \"{}\"\n",
+        dir.display(),
+        env.sops_config.display(),
+        env.key_file.display()
+    );
+    env.write_store_config(&section, &format!("sops = \"{}\"", wrapper.display()), 120);
+
+    let out = env.under_script_env(
+        "umask 077; \"$B\" get other --stdout > \"$OUT\"",
+        &[("B", OsStr::new(common::BIN)), ("OUT", dest.as_os_str())],
+    );
+    let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert_eq!(code(&out), 3, "T67: {combined}");
+    assert!(combined.contains("name-binding"), "T67 message: {combined}");
+    assert!(
+        !log.exists(),
+        "T67: sops was invoked before name-binding check refused the file"
+    );
+
+    // Doctor reports stray files as WARN.
+    let out = env.run(["doctor"], None);
+    let doc_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(doc_stdout.contains("stray files"), "{doc_stdout}");
+    assert!(doc_stdout.contains("README.txt"), "{doc_stdout}");
+
+    // Remove works and creates a backup.
+    std::fs::remove_file(dir.join("other.yaml")).unwrap();
+    let out = env.run(["rm", "api_key", "--yes"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(!entry.exists());
+    assert_eq!(env.ls(), Vec::<String>::new());
+}
+
+/// S9 (6.1.6): `yaml-dir` works without `.sops.yaml` by using explicit
+/// `--age` recipients from the key file (and `init --format binary` creates
+/// the directory and prints the `[^/]+\.bin$` rule).
+#[test]
+fn yaml_dir_without_sops_config_and_init_binary_dir() {
+    let env = TestEnv::new();
+    let dir = setup_yaml_dir(&env, false);
+
+    let out = env.store_value("standalone", b"no-sops-yaml");
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(dir.join("standalone.yaml").is_file());
+    assert_eq!(env.ls(), ["standalone"]);
+
+    // `init --format binary --sops-dir ... --write-sops-config` creates a
+    // 0700 directory, a `.sops.yaml` with `[^/]+\.bin$`, and a config with
+    // `dir = ...` and `format = "binary"`.
+    let base = env.root.path().join("init-bin");
+    let cfg = base.join("config.toml");
+    let key = base.join("keys.txt");
+    let blobs = base.join("repo").join("blobs");
+    let mut c = env.cmd();
+    c.env("SECRIT_CONFIG", &cfg);
+    let out = run_cmd(
+        c,
+        [
+            "init",
+            "--format",
+            "binary",
+            "--sops-dir",
+            blobs.to_str().unwrap(),
+            "--age-key",
+            key.to_str().unwrap(),
+            "--write-sops-config",
+        ],
+        None,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(blobs.is_dir());
+    assert_eq!(std::fs::metadata(&blobs).unwrap().mode() & 0o777, 0o700);
+    let sops_yaml = std::fs::read_to_string(base.join("repo").join(".sops.yaml")).unwrap();
+    assert!(sops_yaml.contains(r"blobs/[^/]+\.bin$"), "{sops_yaml}");
+    let cfg_text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(cfg_text.contains("format = \"binary\""), "{cfg_text}");
+    assert!(cfg_text.contains("dir = "), "{cfg_text}");
+    assert!(!cfg_text.contains("\nfile = "), "{cfg_text}");
 }

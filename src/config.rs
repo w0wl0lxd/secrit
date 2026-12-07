@@ -59,6 +59,8 @@ pub enum ConfigError {
     MissingKey { key: String, backend: &'static str },
     #[error("config key {key} does not apply to the {backend} backend; remove it")]
     ForeignKey { key: String, backend: &'static str },
+    #[error("config key {key}: {reason}")]
+    FormatLocation { key: String, reason: &'static str },
     #[error(
         "config key {key}: use a relative path of plain directory names, with no '.', '..' or hidden part"
     )]
@@ -305,6 +307,9 @@ pub struct SecretServiceStore {
 /// The settings of a sops store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SopsStore {
+    /// For single-file formats (`yaml`, `json`, `dotenv`, `ini`): the store
+    /// file path. For directory formats (`binary`, `yaml-dir`): the store
+    /// directory path (from config key `dir`).
     pub file: PathBuf,
     /// The `format` key. With none, the backend takes the format from the
     /// file name (v0.2 plan 5.8).
@@ -314,6 +319,35 @@ pub struct SopsStore {
     /// The key sources of v0.2 (plan 6.2). The default is v0.1: the age
     /// key file only.
     pub keys: SopsKeys,
+}
+
+impl SopsStore {
+    /// Whether this store is a per-name directory store (`format = "binary"`
+    /// or `format = "yaml-dir"`).
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.format.is_some_and(SopsFormat::is_dir)
+    }
+
+    /// The resolved format of the store.
+    #[must_use]
+    pub fn resolved_format(&self) -> SopsFormat {
+        match self.format {
+            Some(f) if f.is_dir() => f,
+            other => SopsFormat::of_file(other, &self.file),
+        }
+    }
+
+    /// The directory of the store: `file` itself for a directory store,
+    /// else `file.parent()`.
+    #[must_use]
+    pub fn store_dir(&self) -> &Path {
+        if self.is_dir() {
+            &self.file
+        } else {
+            self.file.parent().unwrap_or(Path::new("/"))
+        }
+    }
 }
 
 /// The `kind` of an identity table.
@@ -680,23 +714,7 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
         expand(&v, home, &key(k))
     };
     match s.backend {
-        BackendKind::Sops => {
-            refuse(s.collection.is_some(), "collection")?;
-            refuse(s.unlock.is_some(), "unlock")?;
-            refuse(s.dir.is_some(), "dir")?;
-            refuse(s.prefix.is_some(), "prefix")?;
-            refuse(s.gnupg_home.is_some(), "gnupg_home")?;
-            refuse(s.value.is_some(), "value")?;
-            refuse(s.pinentry.is_some(), "pinentry")?;
-            let keys = parse_keys(&s, home, &key)?;
-            Ok(BackendConfig::Sops(SopsStore {
-                file: required(s.file, "file")?,
-                format: s.format,
-                sops_config: path(s.sops_config, "sops_config")?,
-                age_key_file: path(s.age_key_file, "age_key_file")?,
-                keys,
-            }))
-        }
+        BackendKind::Sops => parse_sops_store(name, s, home),
         BackendKind::Pass => {
             refuse(s.collection.is_some(), "collection")?;
             refuse(s.unlock.is_some(), "unlock")?;
@@ -761,6 +779,75 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
             }))
         }
     }
+}
+
+fn parse_sops_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, ConfigError> {
+    let backend = s.backend.name();
+    let key = |k: &str| format!("stores.{name}.{k}");
+    let refuse = |present: bool, k: &str| {
+        if present {
+            Err(ConfigError::ForeignKey {
+                key: key(k),
+                backend,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let path = |v: Option<String>, k: &str| v.map(|v| expand(&v, home, &key(k))).transpose();
+    let required = |v: Option<String>, k: &str| -> Result<PathBuf, ConfigError> {
+        let v = v.ok_or_else(|| ConfigError::MissingKey {
+            key: key(k),
+            backend,
+        })?;
+        expand(&v, home, &key(k))
+    };
+    refuse(s.collection.is_some(), "collection")?;
+    refuse(s.unlock.is_some(), "unlock")?;
+    refuse(s.prefix.is_some(), "prefix")?;
+    refuse(s.gnupg_home.is_some(), "gnupg_home")?;
+    refuse(s.value.is_some(), "value")?;
+    refuse(s.pinentry.is_some(), "pinentry")?;
+    let is_dir = s.format.is_some_and(SopsFormat::is_dir);
+    let keys = parse_keys(&s, home, &key)?;
+    let location = if is_dir {
+        if s.file.is_some() {
+            return Err(ConfigError::FormatLocation {
+                key: key("file"),
+                reason: "binary and yaml-dir stores use 'dir', not 'file'",
+            });
+        }
+        let raw_dir = s.dir.ok_or_else(|| ConfigError::FormatLocation {
+            key: key("dir"),
+            reason: "binary and yaml-dir stores require 'dir'",
+        })?;
+        expand(&raw_dir, home, &key("dir"))?
+    } else {
+        if s.dir.is_some() {
+            return Err(ConfigError::FormatLocation {
+                key: key("dir"),
+                reason: "single-file sops stores use 'file', not 'dir' (use format = \"binary\" or \"yaml-dir\" for a directory store)",
+            });
+        }
+        required(s.file, "file")?
+    };
+    // v0.2 plan 6.1.4: binary format has no name binding, so a
+    // gated (plugin identity) store refuses format = "binary".
+    if s.format == Some(SopsFormat::Binary)
+        && matches!(keys.identity, Some(Identity::Plugin { .. }))
+    {
+        return Err(ConfigError::FormatLocation {
+            key: key("format"),
+            reason: "format = \"binary\" has no name binding and cannot be used with a plugin identity; use format = \"yaml-dir\"",
+        });
+    }
+    Ok(BackendConfig::Sops(SopsStore {
+        file: location,
+        format: s.format,
+        sops_config: path(s.sops_config, "sops_config")?,
+        age_key_file: path(s.age_key_file, "age_key_file")?,
+        keys,
+    }))
 }
 
 /// The prefix as `a/b`, without a trailing `/`; `None` when it is empty.
@@ -1053,11 +1140,53 @@ timeout_secs = 5
         }
         let c = parse(head).unwrap();
         assert_eq!(sops_of(c.store(Some("a")).unwrap()).format, None);
-        for value in ["\"env\"", "\"binary\"", "\"INI\"", "\"JSON\"", "5"] {
+        for value in ["\"env\"", "\"INI\"", "\"JSON\"", "5"] {
             let e = parse(&format!("{head}format = {value}\n")).unwrap_err();
             assert!(matches!(e, ConfigError::Parse { .. }), "{value}");
             assert!(e.to_string().contains("line 4, column 10"), "{value}: {e}");
         }
+        // binary and yaml-dir require `dir` and forbid `file` (v0.2 plan 5.8).
+        for (value, want) in [
+            ("binary", SopsFormat::Binary),
+            ("yaml-dir", SopsFormat::YamlDir),
+        ] {
+            let ok = parse(&format!(
+                "[stores.a]\nbackend = \"sops\"\nformat = \"{value}\"\ndir = \"/etc/nixos/secrets/d\"\n"
+            ))
+            .unwrap();
+            let s = sops_of(ok.store(Some("a")).unwrap());
+            assert_eq!(s.format, Some(want));
+            assert_eq!(s.file, Path::new("/etc/nixos/secrets/d"));
+            assert!(s.is_dir());
+
+            let with_file = parse(&format!("{head}format = \"{value}\"\n")).unwrap_err();
+            assert!(
+                matches!(with_file, ConfigError::FormatLocation { .. }),
+                "{value}: {with_file}"
+            );
+            let missing_dir = parse(&format!(
+                "[stores.a]\nbackend = \"sops\"\nformat = \"{value}\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(missing_dir, ConfigError::FormatLocation { .. }),
+                "{value}: {missing_dir}"
+            );
+        }
+        // Single-file formats forbid `dir`.
+        let dir_on_yaml = parse(
+            "[stores.a]\nbackend = \"sops\"\nformat = \"yaml\"\ndir = \"/etc/nixos/secrets/d\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(dir_on_yaml, ConfigError::FormatLocation { .. }));
+        // A plugin identity refuses `format = "binary"` (no name binding).
+        let gated_bin = parse(
+            "[stores.a]\nbackend = \"sops\"\nformat = \"binary\"\ndir = \"/s/b\"\n\
+             [stores.a.identity]\nkind = \"plugin\"\nstub = \"/k/s\"\nplugin_dir = \"/k/p\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(gated_bin, ConfigError::FormatLocation { .. }));
+        assert!(gated_bin.to_string().contains("yaml-dir"), "{gated_bin}");
     }
 
     /// v0.2 plan 5.8: a Secret Service store takes `collection` and
@@ -1300,7 +1429,8 @@ timeout_secs = 5
                 "sops",
                 "file = \"/s.yaml\"\n",
                 &[
-                    "dir = \"/d\"\n",
+                    "collection = \"login\"\n",
+                    "unlock = \"refuse\"\n",
                     "prefix = \"p\"\n",
                     "gnupg_home = \"/g\"\n",
                     "value = \"whole\"\n",

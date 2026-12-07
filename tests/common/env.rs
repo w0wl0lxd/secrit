@@ -219,11 +219,7 @@ impl Dirs {
     }
 
     pub fn under_script_with(&self, inner: &str, input: &[u8]) -> Output {
-        run_cmd(
-            self.script_cmd_for(&self.cmd(), inner),
-            std::iter::empty::<&str>(),
-            Some(input),
-        )
+        run_script_input(self.script_cmd_for(&self.cmd(), inner), input)
     }
 
     /// [`Self::under_script`], with `envs` added to the environment. `script`
@@ -244,7 +240,7 @@ impl Dirs {
     ) -> Output {
         let mut s = self.script_cmd_for(&self.cmd(), inner);
         s.envs(envs.iter().copied());
-        run_cmd(s, std::iter::empty::<&str>(), Some(input))
+        run_script_input(s, input)
     }
 
     /// [`Self::under_script`], with `script`'s stdin held open until it
@@ -389,12 +385,24 @@ impl Dirs {
         if found {
             // script may have ended already.
             let _ = input.write_all(answer);
+            let _ = input.flush();
         }
         if !found {
             // A command that never asked would keep the session open.
             let _ = child.kill();
         }
-        drop(input);
+        // On macOS BSD script(1), closing stdin immediately after writing an
+        // answer causes script to inject `^D` (EOF) into the PTY master, which
+        // can race ahead of `answer` and make `read(2)` return 0 bytes. Keep
+        // stdin open until the child exits whenever a non-empty answer was
+        // sent; close immediately when testing EOF (`answer.is_empty()`) or
+        // after killing a stalled child.
+        let held_input = if found && !answer.is_empty() {
+            Some(input)
+        } else {
+            drop(input);
+            None
+        };
         // The exit wait is bounded too: a stall after the prompt must fail
         // the test, not block the suite.
         let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -408,6 +416,7 @@ impl Dirs {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
+        drop(held_input);
         reader.join().unwrap();
         let stdout = std::mem::take(&mut *seen.lock().unwrap());
         assert!(
@@ -828,6 +837,52 @@ pub fn write_sops_config(path: &Path, recipients: &[String]) {
         recipients.join(",")
     );
     std::fs::write(path, text).unwrap();
+}
+
+/// Run a `script` command with `input` written to its stdin. On macOS BSD
+/// `script(1)`, closing stdin immediately after writing injects `^D` (EOF)
+/// into the PTY master ahead of the typed bytes; when `input` is non-empty,
+/// hold stdin open until the child exits so the child reads `input` cleanly.
+fn run_script_input(mut s: Command, input: &[u8]) -> Output {
+    if !cfg!(target_os = "macos") || input.is_empty() {
+        return run_cmd(s, std::iter::empty::<&str>(), Some(input));
+    }
+    s.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = s.spawn().expect("spawn script");
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(input);
+    let _ = stdin.flush();
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut out_pipe, &mut b).unwrap();
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut err_pipe, &mut b).unwrap();
+        b
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(stdin);
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 
 pub fn stderr(out: &Output) -> String {

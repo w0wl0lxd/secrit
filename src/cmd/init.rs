@@ -14,7 +14,7 @@ use super::{interrupted, shell_path};
 use crate::backend::atomic;
 use crate::backend::pass::PassBackend;
 use crate::backend::secret_service::SecretServiceBackend;
-use crate::backend::sops::{SopsBackend, SopsFormat};
+use crate::backend::sops::{SopsBackend, SopsDirBackend, SopsFormat};
 use crate::child;
 use crate::config::{
     BackendConfig, BackendKind, Config, ConfigError, DEFAULT_COLLECTION, Env, PassStore, PassValue,
@@ -37,6 +37,7 @@ pub struct InitArgs {
     pub backend: Option<BackendKind>,
     pub pass_dir: Option<PathBuf>,
     pub sops_file: Option<PathBuf>,
+    pub sops_dir: Option<PathBuf>,
     /// The store file format; written to the config as `format`.
     pub format: Option<SopsFormat>,
     pub sops_config: Option<PathBuf>,
@@ -136,15 +137,59 @@ fn steps(
         &tools_config.age_keygen,
         path_env.as_deref(),
     )?;
-    let backend = SopsBackend::new(sops_store, sops.path.clone(), lock_timeout, &env)?;
+
+    if sops_store.is_dir() {
+        return sops_dir_steps(
+            &config_file,
+            existing.as_ref(),
+            &store,
+            sops_store,
+            &sops.path,
+            &keygen.path,
+            lock_timeout,
+            &env,
+            args,
+            &out,
+        );
+    }
+
+    sops_file_steps(
+        &config_file,
+        existing.as_ref(),
+        &store,
+        sops_store,
+        &sops.path,
+        &keygen.path,
+        lock_timeout,
+        &env,
+        args,
+        &out,
+    )
+}
+
+/// `init` for a single-file sops store (YAML, JSON, dotenv, INI).
+#[allow(clippy::too_many_arguments, reason = "one init branch, called once")]
+fn sops_file_steps(
+    config_file: &Path,
+    existing: Option<&Config>,
+    store: &StoreConfig,
+    sops_store: &SopsStore,
+    sops_path: &Path,
+    keygen_path: &Path,
+    lock_timeout: Duration,
+    env: &Env,
+    args: &InitArgs,
+    out: &Out,
+) -> Result<(), Error> {
+    let backend = SopsBackend::new(sops_store, sops_path.to_path_buf(), lock_timeout, env)?;
     // Before any file is made: sops must read the file name in the
     // store's format.
     backend.check_file_name()?;
     let (a, b, c) = backend.checked_version()?;
     out.note(&format!(
         "sops {a}.{b}.{c} at {}; age-keygen at {}",
-        escape(&sops.path.to_string_lossy()),
-        escape(&keygen.path.to_string_lossy())
+        escape(&sops_path.to_string_lossy()),
+        escape(&keygen_path.to_string_lossy())
     ));
 
     // The gate lists the store file only when it is absent now.
@@ -152,14 +197,14 @@ fn steps(
 
     // 2. Age key, and the write gate before the first write.
     let recipients = key_and_gate(
-        &backend,
-        &keygen.path,
+        backend.age_key_file(),
+        keygen_path,
         sops_store,
         &store.name,
-        &config_file,
+        config_file,
         existing.is_none(),
         args,
-        &out,
+        out,
     )?;
 
     // 3 and 4. The store file, and the .sops.yaml it needs when it is new.
@@ -182,23 +227,23 @@ fn steps(
         let backend = sops_config(
             backend,
             sops_store,
-            &env,
+            env,
             args,
             &recipients,
             lock_timeout,
-            &out,
+            out,
         )?;
         interrupted()?;
-        new_store_file(&backend, &out)?;
+        new_store_file(&backend, out)?;
     }
     interrupted()?;
 
     // 5. Config.
-    write_config(&config_file, existing.as_ref(), &store, args, &out)?;
+    write_config(config_file, existing, store, args, out)?;
     interrupted()?;
 
     // 6. Next steps.
-    next_steps(sops_store, &env, &out)?;
+    next_steps(sops_store, env, out)?;
     interrupted()
 }
 
@@ -206,7 +251,7 @@ fn steps(
 /// asked once before the first write.
 #[allow(clippy::too_many_arguments, reason = "one step of init, called once")]
 fn key_and_gate(
-    backend: &SopsBackend,
+    age_key_path: Option<&Path>,
     keygen: &Path,
     sops_store: &SopsStore,
     store_name: &str,
@@ -215,7 +260,7 @@ fn key_and_gate(
     args: &InitArgs,
     out: &Out,
 ) -> Result<Vec<String>, Error> {
-    let Some(key) = backend.age_key_file().map(Path::to_path_buf) else {
+    let Some(key) = age_key_path.map(Path::to_path_buf) else {
         return Err(Error::Usage(
             "no age key path: pass --age-key, or set HOME or XDG_CONFIG_HOME".into(),
         ));
@@ -233,9 +278,18 @@ fn key_and_gate(
     };
     interrupted()?;
     if !args.dry_run {
+        let store_exists = if sops_store.is_dir() {
+            !matches!(
+                std::fs::symlink_metadata(&sops_store.file),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        } else {
+            sops_store.file.exists()
+        };
         let plan = WritePlan {
             key: (!key_exists).then_some(key.as_path()),
-            store_file: (!sops_store.file.exists()).then_some(sops_store.file.as_path()),
+            store_file: (!store_exists).then_some(sops_store.file.as_path()),
+            is_dir: sops_store.is_dir(),
             sops_config: args.write_sops_config,
             config: config_is_new.then_some(config_file),
         };
@@ -264,7 +318,9 @@ fn key_and_gate(
 struct WritePlan<'a> {
     key: Option<&'a Path>,
     store_file: Option<&'a Path>,
-    /// `--write-sops-config`: a `.sops.yaml` when none covers the new file.
+    /// True for `binary` and `yaml-dir` directory stores.
+    is_dir: bool,
+    /// `--write-sops-config`: a `.sops.yaml` when none covers the store.
     sops_config: bool,
     config: Option<&'a Path>,
 }
@@ -276,10 +332,20 @@ impl WritePlan<'_> {
             c.push(format!("the age key {}", escape_path(k)));
         }
         if let Some(f) = self.store_file {
-            c.push(format!("the store file {}", escape_path(f)));
-            if self.sops_config {
-                c.push("a .sops.yaml when none covers the store file".to_owned());
-            }
+            let what = if self.is_dir {
+                "the store directory"
+            } else {
+                "the store file"
+            };
+            c.push(format!("{what} {}", escape_path(f)));
+        }
+        if self.sops_config && (self.is_dir || self.store_file.is_some()) {
+            let target = if self.is_dir {
+                "the store directory"
+            } else {
+                "the store file"
+            };
+            c.push(format!("a .sops.yaml when none covers {target}"));
         }
         if let Some(p) = self.config {
             c.push(format!("the config {}", escape_path(p)));
@@ -378,12 +444,13 @@ fn pass_steps(
     out: &Out,
 ) -> Result<(), Error> {
     if args.sops_file.is_some()
+        || args.sops_dir.is_some()
         || args.sops_config.is_some()
         || args.age_key.is_some()
         || args.write_sops_config
     {
         return Err(Error::Usage(
-            "--sops-file, --sops-config, --age-key and --write-sops-config are for a sops store, not a pass store".into(),
+            "--sops-file, --sops-dir, --sops-config, --age-key and --write-sops-config are for a sops store, not a pass store".into(),
         ));
     }
     let env = |k: &str| std::env::var_os(k);
@@ -495,6 +562,7 @@ fn secret_service_steps(
 ) -> Result<(), Error> {
     let sops_flags: Vec<&str> = [
         (args.sops_file.is_some(), "--sops-file"),
+        (args.sops_dir.is_some(), "--sops-dir"),
         (args.sops_config.is_some(), "--sops-config"),
         (args.age_key.is_some(), "--age-key"),
         (args.write_sops_config, "--write-sops-config"),
@@ -553,6 +621,189 @@ fn secret_service_steps(
     Ok(())
 }
 
+/// `init` for a per-name directory sops store (`format = "binary"` or
+/// `format = "yaml-dir"`, v0.2 plan 6.1.4, 6.1.6). Creates the store
+/// directory (mode 0700), ensures a `.sops.yaml` rule exists for binary
+/// stores (or prints the `path_regex: <dir>/[^/]+\.bin$` rule), and writes
+/// the config.
+#[allow(clippy::too_many_arguments, reason = "one init branch, called once")]
+fn sops_dir_steps(
+    config_file: &Path,
+    existing: Option<&Config>,
+    store: &StoreConfig,
+    sops_store: &SopsStore,
+    sops_path: &Path,
+    keygen_path: &Path,
+    lock_timeout: Duration,
+    env: &Env,
+    args: &InitArgs,
+    out: &Out,
+) -> Result<(), Error> {
+    let backend = SopsDirBackend::new(sops_store, sops_path.to_path_buf(), lock_timeout, env);
+    let (a, b, c) = backend.checked_version()?;
+    out.note(&format!(
+        "sops {a}.{b}.{c} at {}; age-keygen at {}",
+        escape(&sops_path.to_string_lossy()),
+        escape(&keygen_path.to_string_lossy())
+    ));
+
+    let dir = backend.dir();
+    let dir_existed = match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => true,
+        Ok(_) => {
+            return Err(Error::Refused(format!(
+                "the store directory {} is a symlink or not a directory",
+                escape_path(dir)
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(Error::Failed(format!("stat {}: {e}", dir.display()))),
+    };
+
+    let recipients = key_and_gate(
+        backend.age_key_file(),
+        keygen_path,
+        sops_store,
+        &store.name,
+        config_file,
+        existing.is_none(),
+        args,
+        out,
+    )?;
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {
+            out.note(&format!(
+                "store directory {} exists; unchanged",
+                escape_path(dir)
+            ));
+        }
+        Ok(_) => {
+            return Err(Error::Refused(format!(
+                "the store directory {} is a symlink or not a directory",
+                escape_path(dir)
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if dir_existed && !args.dry_run {
+                return Err(Error::Failed(format!(
+                    "the store directory {} was removed while init ran; run 'secrit init' again",
+                    escape_path(dir)
+                )));
+            }
+            out.step(&format!(
+                "create the store directory {} (mode 0700)",
+                escape_path(dir)
+            ));
+            if !args.dry_run {
+                make_dir(dir)?;
+            }
+        }
+        Err(e) => return Err(Error::Failed(format!("stat {}: {e}", dir.display()))),
+    }
+    interrupted()?;
+
+    // Binary stores need a `.sops.yaml` creation rule (`<dir>/[^/]+\.bin$`).
+    // `yaml-dir` stores encrypt with explicit `--age` recipients, so a
+    // `.sops.yaml` is optional unless `--write-sops-config` is requested.
+    let fmt = sops_store.resolved_format();
+    if fmt == SopsFormat::Binary || args.write_sops_config {
+        sops_dir_config(&backend, sops_store, args, &recipients, out)?;
+        interrupted()?;
+    }
+
+    write_config(config_file, existing, store, args, out)?;
+    interrupted()?;
+
+    next_steps(sops_store, env, out)?;
+    interrupted()
+}
+
+/// Ensure `.sops.yaml` covers a binary or yaml-dir store directory, or
+/// print the `path_regex: <dir>/[^/]+\.<ext>$` rule snippet.
+fn sops_dir_config(
+    backend: &SopsDirBackend,
+    store: &SopsStore,
+    args: &InitArgs,
+    recipients: &[String],
+    out: &Out,
+) -> Result<(), Error> {
+    let ext = store.resolved_format().temp_ext();
+    if let Some(p) = backend.sops_config().map(Path::to_path_buf)
+        && p.exists()
+    {
+        backend.check_sops_config()?;
+        if backend.rule_matches()? {
+            out.note(&format!(
+                "{} has a creation rule for the store directory",
+                escape(&p.to_string_lossy())
+            ));
+            return Ok(());
+        }
+        let dir = p.parent().unwrap_or(Path::new("/"));
+        print_snippet(&dir_rule_snippet(dir, backend.dir(), ext, recipients));
+        return Err(Error::Failed(format!(
+            "{} has no creation rule for {}/*.{ext}; add the rule above (secrit never edits an existing .sops.yaml)",
+            p.display(),
+            backend.dir().display()
+        )));
+    }
+    let target = backend.sops_config().map_or_else(
+        || {
+            let parent = backend.dir().parent().unwrap_or(Path::new("/"));
+            find_root(parent)
+                .unwrap_or_else(|| parent.to_path_buf())
+                .join(".sops.yaml")
+        },
+        Path::to_path_buf,
+    );
+    let base_dir = target.parent().unwrap_or(Path::new("/"));
+    let snippet = dir_rule_snippet(base_dir, backend.dir(), ext, recipients);
+    if !args.write_sops_config {
+        print_snippet(&snippet);
+        return Err(Error::Failed(format!(
+            "no .sops.yaml covers {}/*.{ext}; save the rule above as {}, or rerun with --write-sops-config",
+            backend.dir().display(),
+            target.display()
+        )));
+    }
+    out.step(&format!(
+        "create {} with one creation rule",
+        escape(&target.to_string_lossy())
+    ));
+    if args.dry_run {
+        return Ok(());
+    }
+    if !base_dir.exists() {
+        make_dir(base_dir)?;
+    }
+    create_new(&target, snippet.as_bytes(), 0o644)
+}
+
+/// A `.sops.yaml` rule matching `<store_dir>/[^/]+\.<ext>$`, relative to
+/// `base_dir` (v0.2 plan 6.1.4).
+fn dir_rule_snippet(base_dir: &Path, store_dir: &Path, ext: &str, recipients: &[String]) -> String {
+    let rel = store_dir.strip_prefix(base_dir).unwrap_or(store_dir);
+    let escaped_ext = regex_escape(ext);
+    let regex = if rel.as_os_str().is_empty() {
+        format!("(^|/)[^/]+\\.{escaped_ext}$")
+    } else {
+        format!(
+            "(^|/){}/[^/]+\\.{escaped_ext}$",
+            regex_escape(&rel.to_string_lossy())
+        )
+    };
+    let age = if recipients.is_empty() {
+        "age1... # the recipient of your age key".to_owned()
+    } else {
+        recipients.join(",")
+    };
+    format!(
+        "creation_rules:\n  - path_regex: '{}'\n    age: {age}\n",
+        regex.replace('\'', "''")
+    )
+}
+
 /// The store that this run sets up: the flags, else the config.
 fn store_config(
     args: &InitArgs,
@@ -566,20 +817,45 @@ fn store_config(
     let absolute = |p: &Path| {
         std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
     };
-    let file = match (&args.sops_file, configured_sops) {
-        (Some(f), _) => absolute(f)?,
-        (None, Some(s)) => s.file.clone(),
-        (None, None) => {
-            return Err(Error::Usage(format!(
-                "no config names store '{name}'; pass --sops-file PATH"
-            )));
+    let format = args
+        .format
+        .or_else(|| configured_sops.and_then(|s| s.format));
+    let is_dir = format.is_some_and(SopsFormat::is_dir);
+    let file = if is_dir {
+        if args.sops_file.is_some() {
+            return Err(Error::Usage(
+                "--sops-file does not apply to binary or yaml-dir stores; pass --sops-dir PATH"
+                    .into(),
+            ));
+        }
+        match (&args.sops_dir, configured_sops) {
+            (Some(d), _) => absolute(d)?,
+            (None, Some(s)) if s.is_dir() => s.file.clone(),
+            (None, _) => {
+                return Err(Error::Usage(format!(
+                    "no config names directory store '{name}'; pass --sops-dir PATH"
+                )));
+            }
+        }
+    } else {
+        if args.sops_dir.is_some() {
+            return Err(Error::Usage(
+                "--sops-dir requires --format binary or --format yaml-dir".into(),
+            ));
+        }
+        match (&args.sops_file, configured_sops) {
+            (Some(f), _) => absolute(f)?,
+            (None, Some(s)) => s.file.clone(),
+            (None, None) => {
+                return Err(Error::Usage(format!(
+                    "no config names store '{name}'; pass --sops-file PATH"
+                )));
+            }
         }
     };
     let sops = SopsStore {
         file,
-        format: args
-            .format
-            .or_else(|| configured_sops.and_then(|s| s.format)),
+        format,
         sops_config: match &args.sops_config {
             Some(p) => Some(absolute(p)?),
             None => configured_sops.and_then(|s| s.sops_config.clone()),
@@ -611,16 +887,19 @@ fn refuse_a_differing_flag(have: &SopsStore, store: &SopsStore, name: &str) -> R
     };
     let mut differ = Vec::new();
     if have.file != store.file {
+        let (flag, key) = if have.is_dir() {
+            ("--sops-dir", "dir")
+        } else {
+            ("--sops-file", "file")
+        };
         differ.push(format!(
-            "--sops-file (the config has file = {})",
+            "{flag} (the config has {key} = {})",
             shown(Some(&have.file))
         ));
     }
     // A flag that names the format the config already resolves to is not
     // a difference.
-    if have.format != store.format
-        && Some(SopsFormat::of_file(have.format, &have.file)) != store.format
-    {
+    if have.format != store.format && Some(have.resolved_format()) != store.format {
         differ.push(format!(
             "--format (the config has format = {})",
             have.format.map_or("(not set)", SopsFormat::name)
@@ -1051,6 +1330,15 @@ fn new_stores<'a>(
     args: &InitArgs,
 ) -> std::collections::BTreeMap<&'a str, NewStore<'a>> {
     let new = match &store.backend {
+        BackendConfig::Sops(sops) if sops.is_dir() => NewStore {
+            backend: "sops",
+            file: None,
+            format: sops.format.map(SopsFormat::name),
+            sops_config: args.sops_config.as_ref().and(sops.sops_config.as_deref()),
+            age_key_file: args.age_key.as_ref().and(sops.age_key_file.as_deref()),
+            dir: Some(&sops.file),
+            collection: None,
+        },
         BackendConfig::Sops(sops) => NewStore {
             backend: "sops",
             file: Some(&sops.file),
@@ -1107,25 +1395,25 @@ fn next_steps(
     out: &Out,
 ) -> Result<(), Error> {
     let file = &store.file;
-    if let Some(repo) = file
-        .parent()
-        .and_then(|d| Repo::open(d, env).ok().flatten())
-    {
+    let repo_dir = store.store_dir();
+    if let Some(repo) = Repo::open(repo_dir, env).ok().flatten() {
         if let Some(hint) = super::ignore_hint(&repo, store)? {
             out.note(&format!("next: ignore temp copies: {hint}"));
         }
-        let tracked = if file.exists() {
-            repo.is_tracked(file)
-        } else {
-            Ok(true)
-        };
-        super::git_interrupted(&tracked)?;
-        if tracked.is_ok_and(|t| !t) {
-            out.note(&format!(
-                "next: {}",
-                super::doctor::git_add_hint(&repo, file)
-            ));
-            out.note(&format!("next: {}", super::spell_hint(&repo, file)));
+        if !store.is_dir() {
+            let tracked = if file.exists() {
+                repo.is_tracked(file)
+            } else {
+                Ok(true)
+            };
+            super::git_interrupted(&tracked)?;
+            if tracked.is_ok_and(|t| !t) {
+                out.note(&format!(
+                    "next: {}",
+                    super::doctor::git_add_hint(&repo, file)
+                ));
+                out.note(&format!("next: {}", super::spell_hint(&repo, file)));
+            }
         }
     }
     out.note(
@@ -1133,9 +1421,12 @@ fn next_steps(
     );
     // sops-nix gives out a dotenv or an INI file only whole, so `wire`
     // refuses it.
-    out.note(match SopsFormat::of_file(store.format, &store.file) {
-        SopsFormat::Yaml | SopsFormat::Json => {
+    out.note(match store.resolved_format() {
+        SopsFormat::Yaml | SopsFormat::Json | SopsFormat::YamlDir => {
             "next: 'secrit store NAME', then 'secrit wire NAME' for the sops-nix stanza"
+        }
+        SopsFormat::Binary => {
+            "next: 'secrit store --binary NAME < FILE', then 'secrit wire NAME' for the sops-nix stanza"
         }
         SopsFormat::Dotenv => {
             "next: 'secrit store NAME'; a program reads the store with: sops exec-env FILE 'COMMAND'"
@@ -1165,6 +1456,45 @@ mod tests {
         let s = rule_snippet(Path::new("/x"), Path::new("/x/it's.yaml"), &[]);
         assert!(s.contains("path_regex: '(^|/)it''s\\.yaml$'"), "{s}");
         assert!(s.contains("age: age1..."), "{s}");
+    }
+
+    #[test]
+    fn dir_rule_snippet_handles_same_base_and_subdir() {
+        let same = dir_rule_snippet(
+            Path::new("/s/bin"),
+            Path::new("/s/bin"),
+            "bin",
+            &["age1abc".into()],
+        );
+        assert_eq!(
+            same,
+            "creation_rules:\n  - path_regex: '(^|/)[^/]+\\.bin$'\n    age: age1abc\n"
+        );
+        let sub = dir_rule_snippet(
+            Path::new("/s"),
+            Path::new("/s/bin"),
+            "bin",
+            &["age1abc".into()],
+        );
+        assert_eq!(
+            sub,
+            "creation_rules:\n  - path_regex: '(^|/)bin/[^/]+\\.bin$'\n    age: age1abc\n"
+        );
+    }
+
+    #[test]
+    fn write_plan_lists_sops_config_for_existing_dir_store() {
+        let plan = WritePlan {
+            key: None,
+            store_file: None,
+            is_dir: true,
+            sops_config: true,
+            config: None,
+        };
+        assert_eq!(
+            plan.creates(),
+            vec!["a .sops.yaml when none covers the store directory".to_owned()]
+        );
     }
 
     /// `--format` differs from the config only when it names another

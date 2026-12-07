@@ -17,8 +17,12 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(target_os = "macos")]
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::termios::{
     LocalModes, OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr,
@@ -204,18 +208,82 @@ pub fn wait_readable(fd: impl AsFd) -> Result<(), ReadError> {
     }
 }
 
+/// Temporarily sets `O_NONBLOCK` on our private `/dev/tty` open file
+/// description on macOS (where XNU `poll(2)` on `/dev/tty` returns
+/// `POLLNVAL` immediately) and restores the original status flags on drop.
+#[cfg(target_os = "macos")]
+struct NonBlockGuard<'a> {
+    tty: &'a File,
+    orig: OFlags,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> NonBlockGuard<'a> {
+    fn enter(tty: &'a File) -> io::Result<Self> {
+        let orig = fcntl_getfl(tty)?;
+        if !orig.contains(OFlags::NONBLOCK) {
+            fcntl_setfl(tty, orig | OFlags::NONBLOCK)?;
+        }
+        Ok(Self { tty, orig })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NonBlockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = fcntl_setfl(self.tty, self.orig);
+    }
+}
+
+/// Read up to `buf.len()` bytes from `/dev/tty` while polling the deferred
+/// signal flag. On macOS, XNU `poll(2)` returns `POLLNVAL` on `/dev/tty`, so
+/// a blocking `read(2)` would restart under `SA_RESTART` and ignore TERM/INT;
+/// setting `O_NONBLOCK` on our private `/dev/tty` descriptor lets the loop
+/// check [`signals::pending`] cleanly without `unsafe`.
+#[cfg(target_os = "macos")]
+fn read_tty_interruptible(tty: &File, buf: &mut [u8]) -> Result<usize, ReadError> {
+    let _critical = signals::Critical::enter();
+    let _nb = NonBlockGuard::enter(tty)?;
+    loop {
+        if signals::pending() {
+            return Err(ReadError::Interrupted);
+        }
+        match (&*tty).read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(ReadError::Io(e)),
+        }
+    }
+}
+
+/// Read up to `buf.len()` bytes from `/dev/tty` after `poll(2)` reports it
+/// readable (or return `Err(ReadError::Interrupted)` on a deferred signal).
+#[cfg(not(target_os = "macos"))]
+fn read_tty_interruptible(tty: &File, buf: &mut [u8]) -> Result<usize, ReadError> {
+    loop {
+        wait_readable(tty)?;
+        match (&*tty).read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(ReadError::Io(e)),
+        }
+    }
+}
+
 /// Read one line into `buf[*len..]` and advance `*len`. The newline is not
 /// kept. `buf` is never grown, so no partial copy is left in freed memory.
 pub fn read_line(tty: &File, buf: &mut [u8], len: &mut usize) -> Result<LineEnd, ReadError> {
     let start = *len;
     loop {
-        wait_readable(tty)?;
         if *len == buf.len() {
             return Err(ReadError::BufferFull);
         }
-        match (&*tty).read(&mut buf[*len..]) {
-            Ok(0) => return Ok(LineEnd::Eof),
-            Ok(n) => {
+        match read_tty_interruptible(tty, &mut buf[*len..])? {
+            0 => return Ok(LineEnd::Eof),
+            n => {
                 *len += n;
                 if buf[*len - 1] == b'\n' {
                     *len -= 1;
@@ -225,8 +293,6 @@ pub fn read_line(tty: &File, buf: &mut [u8], len: &mut usize) -> Result<LineEnd,
                     return Ok(LineEnd::Newline);
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(ReadError::Io(e)),
         }
     }
 }
@@ -234,14 +300,8 @@ pub fn read_line(tty: &File, buf: &mut [u8], len: &mut usize) -> Result<LineEnd,
 /// Wait for one key in raw mode. The caller holds a [`ModeGuard::raw`].
 pub fn wait_key(tty: &File) -> Result<(), ReadError> {
     let mut byte = [0u8; 1];
-    loop {
-        wait_readable(tty)?;
-        match (&*tty).read(&mut byte) {
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(ReadError::Io(e)),
-        }
-    }
+    let _ = read_tty_interruptible(tty, &mut byte)?;
+    Ok(())
 }
 
 /// The longest typed name that the write gate reads (PLAN-v0.2 4.2).
@@ -278,14 +338,7 @@ pub fn confirm_typed(question: &str, expected: &str) -> Result<bool, Error> {
 /// record is never joined to the first. Returns the bytes read; `0` is end
 /// of input.
 fn read_record(tty: &File, buf: &mut [u8]) -> Result<usize, ReadError> {
-    loop {
-        wait_readable(tty)?;
-        match (&*tty).read(buf) {
-            Ok(n) => return Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(ReadError::Io(e)),
-        }
-    }
+    read_tty_interruptible(tty, buf)
 }
 
 /// The comparison of [`confirm_typed`]: byte for byte, with no trimming and

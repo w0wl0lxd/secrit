@@ -2,6 +2,8 @@
 //! factory that builds a store's backend from the config.
 
 pub mod atomic;
+#[cfg(target_os = "macos")]
+pub mod keychain;
 pub mod pass;
 pub mod secret_service;
 pub mod sops;
@@ -18,6 +20,8 @@ use crate::report::Report;
 use crate::secret::SecretValue;
 use crate::tools::{self, Program, ResolvedTool, ToolSource};
 
+#[cfg(target_os = "macos")]
+use self::keychain::KeychainBackend;
 use self::pass::PassBackend;
 use self::secret_service::SecretServiceBackend;
 use self::sops::{SopsBackend, SopsDirBackend, SopsFormat};
@@ -229,6 +233,10 @@ pub fn open_with(
                 env,
             )?))
         }
+        #[cfg(target_os = "macos")]
+        BackendConfig::Keychain(kc) => {
+            Ok(Box::new(KeychainBackend::new(kc, config.lock_timeout, env)))
+        }
     }
 }
 
@@ -256,6 +264,20 @@ pub enum Location {
     Collection(Box<CollectionRef>),
     /// A directory with one file per name.
     Dir(PathBuf),
+    /// Generic password items in a macOS Keychain under one service name
+    /// (v0.2 plan 5.3, 6.5, S18). Boxed to keep `BackendError` small.
+    #[cfg(target_os = "macos")]
+    Keychain(Box<KeychainRef>),
+}
+
+/// The items of one secrit store in a macOS Keychain.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeychainRef {
+    /// The `kSecAttrService` name (`secrit.<store>` by default).
+    pub service: String,
+    /// Explicit keychain file path, or `None` for the default login keychain.
+    pub keychain: Option<PathBuf>,
 }
 
 /// The items of one secrit store in a Secret Service collection.
@@ -276,6 +298,15 @@ impl Location {
         }))
     }
 
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub fn keychain(service: &str, keychain: Option<PathBuf>) -> Self {
+        Location::Keychain(Box::new(KeychainRef {
+            service: service.to_owned(),
+            keychain,
+        }))
+    }
+
     /// What `store --replace` keeps of the old value, for the "already
     /// exists" error.
     #[must_use]
@@ -283,6 +314,20 @@ impl Location {
         match self {
             Location::File(_) | Location::Dir(_) => "a ciphertext backup is kept",
             Location::Collection(_) => "no backup is kept; secrit asks first",
+            #[cfg(target_os = "macos")]
+            Location::Keychain(_) => "no backup is kept; secrit asks first",
+        }
+    }
+
+    /// How the user can unlock a locked store, for [`BackendError::Locked`].
+    #[must_use]
+    pub fn locked_hint(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Location::Keychain(_) => "unlock it with 'security unlock-keychain' or Keychain Access",
+            _ => {
+                "unlock it (log in to the desktop session, or use the keyring manager), or set unlock = \"prompt\" in the config"
+            }
         }
     }
 }
@@ -299,6 +344,20 @@ impl fmt::Display for Location {
                 escape(&c.store)
             ),
             Location::File(p) | Location::Dir(p) => f.write_str(&escape_path(p)),
+            #[cfg(target_os = "macos")]
+            Location::Keychain(k) => match &k.keychain {
+                Some(p) => write!(
+                    f,
+                    "macOS Keychain {} (service={})",
+                    escape_path(p),
+                    escape(&k.service)
+                ),
+                None => write!(
+                    f,
+                    "macOS Keychain (default, service={})",
+                    escape(&k.service)
+                ),
+            },
         }
     }
 }
@@ -465,11 +524,9 @@ pub enum BackendError {
         step: &'static str,
         what: String,
     },
-    /// The collection is locked, and the config does not let secrit ask the
-    /// daemon to unlock it (Q30).
-    #[error(
-        "{0} is locked; unlock it (log in to the desktop session, or use the keyring manager), or set unlock = \"prompt\" in the config"
-    )]
+    /// The collection or keychain is locked, and secrit will not open a GUI
+    /// unlock prompt (Q30).
+    #[error("{0} is locked; {hint}", hint = Location::locked_hint(.0))]
     Locked(Location),
     /// The session bus address or socket failed the checks of v0.2 plan
     /// 6.3 (T31).
@@ -871,6 +928,33 @@ mod tests {
             assert_eq!(e.to_string(), text);
             assert_eq!(e.exit(), exit, "{text}");
         }
+    }
+
+    /// The Keychain location renders escaped service/path and notes no backup.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_location_renders_and_escapes() {
+        let def = Location::keychain("secrit.mac", None);
+        assert_eq!(
+            def.to_string(),
+            "macOS Keychain (default, service=secrit.mac)"
+        );
+        assert_eq!(def.replace_note(), "no backup is kept; secrit asks first");
+        assert_eq!(
+            BackendError::Locked(def.clone()).to_string(),
+            "macOS Keychain (default, service=secrit.mac) is locked; unlock it with 'security unlock-keychain' or Keychain Access"
+        );
+        assert!(
+            !BackendError::Locked(def)
+                .to_string()
+                .contains("unlock = \"prompt\"")
+        );
+        let explicit =
+            Location::keychain("s\u{1b}vc", Some(PathBuf::from("/tmp/a\u{7}b.keychain-db")));
+        assert_eq!(
+            explicit.to_string(),
+            "macOS Keychain /tmp/a\\x07b.keychain-db (service=s\\x1bvc)"
+        );
     }
 
     /// A store path with a control character is escaped in every error,

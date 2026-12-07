@@ -1,0 +1,5 @@
+# Per-binary test timeout overrides (v0.2 plan S18: every Keychain test has a
+# 60 s limit so a Keychain dialog can never hang a runner).
+[[profile.default.overrides]]
+filter = 'binary(backend_keychain)'
+slow-timeout = { period = "30s", terminate-after = 2 }

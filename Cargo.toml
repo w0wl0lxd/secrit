@@ -32,6 +32,9 @@ which = "8.0.6"
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 zeroize = { version = "1.9.1", features = ["std"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

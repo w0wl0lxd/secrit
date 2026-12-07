@@ -79,6 +79,7 @@ fn backend_kind(b: cli::InitBackend) -> config::BackendKind {
         cli::InitBackend::Sops => config::BackendKind::Sops,
         cli::InitBackend::Pass => config::BackendKind::Pass,
         cli::InitBackend::SecretService => config::BackendKind::SecretService,
+        cli::InitBackend::Keychain => config::BackendKind::Keychain,
     }
 }
 

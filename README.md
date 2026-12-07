@@ -8,9 +8,10 @@ scrollback, and the write is crash-safe and lock-protected. The design is in
 
 Status: v0.1, with v0.2 work in progress. Every v0.1 command works: `store`, `get`, `ls`,
 `rm`, `init`, `doctor` and `wire`. `run` (v0.2) works on Linux (see
-[What works](#what-works)). v0.2 adds a second backend: a
-[Secret Service store](#secret-service-store) keeps each value as an item of
-gnome-keyring, KWallet or the KeePassXC Secret Service server.
+[What works](#what-works)). v0.2 adds three more backends: a
+[Secret Service store](#secret-service-store) (gnome-keyring, KWallet or KeePassXC on
+Linux), a [pass layout store](#pass-layout-store), and a
+[macOS Keychain store](#macos-keychain-store) on macOS.
 
 ## What secrit does not protect against
 
@@ -65,6 +66,15 @@ Read this first.
   (secrit says so and asks first), and the daemon can keep old data in its own files.
   The value crosses the bus encrypted (a DH session), but the `secret-service` and `zbus`
   crates keep more copies in memory that secrit cannot wipe. secrit wipes its own copies.
+- **macOS Keychain stores.** The Keychain item ACL trusts the `secrit` binary itself: it
+  stops other programs without your approval, not an agent that runs `secrit` once
+  secrit's own env and terminal checks pass (T29). A rebuilt binary or a new Nix store
+  path loses that ACL identity, and the next read opens a macOS approval dialog (T38). A
+  Keychain store keeps no backup: `store --replace` and `rm` destroy the old value
+  (secrit says so and asks first), and the Keychain database may retain old data in its
+  own files (T55). Security.framework and `CFData` buffers also keep copies in memory
+  that secrit cannot wipe; secrit copies values into its own zeroized buffer at once
+  (T56).
 
 ## Install
 
@@ -479,6 +489,49 @@ recipient key, then writes the config or, when a config exists, prints the
 - `doctor` checks the `gpg` binary and version, the store directory, the `GNUPGHOME` mode,
   the `.gpg-id`, each recipient key, a `.gpg-id.sig` (warn) and the git state.
 
+## macOS Keychain store
+
+On macOS, a store with `backend = "keychain"` keeps each secret as a generic password item
+(`kSecClassGenericPassword`) in the macOS Keychain via `Security.framework` (never via
+`security add-generic-password -w`, which would put the value on argv). secrit needs no
+sops, age key or gpg for it. On non-macOS builds, `backend = "keychain"` is refused with a
+platform error naming macOS.
+
+```toml
+[stores.mac]
+backend = "keychain"
+service = "secrit.mac"                             # optional; default "secrit.<store name>"
+keychain = "~/Library/Keychains/test.keychain-db"  # optional; default: the user's login keychain
+```
+
+```sh
+secrit init --backend keychain --store mac   # checks the keychain, writes the config
+secrit --store mac store github-token
+secrit --store mac ls                        # attributes only; does not decrypt
+```
+
+- **Items.** Each item uses `kSecAttrService = <service>` (default `secrit.<store>`) and
+  `kSecAttrAccount = NAME`. Nested names (`app/db/pass`) are stored as flat account
+  strings. Two stores in one keychain with different `service` values do not see each
+  other's items.
+- **Create only.** Without `--replace`, secrit calls `SecKeychainAddGenericPassword`,
+  which atomically fails with `errSecDuplicateItem` if the `(service, account)` item
+  already exists.
+- **No backup.** `store --replace` and `rm` print `no backup; the old value is gone` and
+  ask for `y` on the terminal (or `--yes`), even for you (T55). Under an agent, the typed
+  name of [the write gate](#rules-secrit-enforces) replaces the `y`.
+- **ACL and signing.** Keychain items trust the creating binary: other programs need your
+  approval to read, while `secrit` itself is trusted (T29; `secrit doctor` reports
+  `other programs need your approval to read; secrit itself is trusted`). A rebuilt or
+  unsigned binary (or a new Nix store path) loses that identity and triggers a macOS
+  dialog on the next read; `doctor` warns when the binary is unsigned or ad-hoc signed
+  (T38).
+- **Locked keychain.** Reads disable Keychain user interaction so a locked keychain exits
+  3 instead of hanging on a GUI prompt, while `ls` reads attributes without decrypting.
+- **Deadline.** Each Keychain call has a 60 second limit; SIGINT or SIGTERM exits 130.
+- `wire` exits 3 on a Keychain store: sops-nix cannot read it. A program reads the value
+  with `secrit --store mac get --stdout NAME`.
+
 ## Use
 
 ```sh
@@ -653,6 +706,7 @@ not one that lands after it.
 | `get` (reveal, `--stdout`) | Works | |
 | `init`, `doctor`, `wire` | Works | |
 | Secret Service store (`backend = "secret-service"`) | Not in v0.1 | v0.2: works (Linux) |
+| macOS Keychain store (`backend = "keychain"`) | Not in v0.1 | v0.2: works (macOS, S18) |
 | `completions bash\|fish\|zsh` | Works (hidden) | |
 | home-manager module | Works | |
 | pass layout store (`backend = "pass"`) | Not in v0.1 | Works on this branch (v0.2, S11) |

@@ -14,6 +14,8 @@
 pub mod conformance;
 pub mod env;
 pub mod fixture;
+#[cfg(target_os = "macos")]
+pub mod fixture_keychain;
 pub mod fixture_pass;
 #[cfg(target_os = "linux")]
 pub mod fixture_secret_service;

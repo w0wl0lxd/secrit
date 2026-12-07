@@ -240,6 +240,26 @@ fn resolve(program: &OsStr) -> Result<PathBuf, Error> {
 
 /// Read the values, hand them to CMD and run it.
 pub fn run(ctx: &Ctx, plan: &Plan) -> Result<Ended, Error> {
+    // v0.2 plan 6.7.2 rules 5 and 6: under agent detection or with no
+    // `/dev/tty`, every gated decrypt (including `run --file`) is refused
+    // before reading or touching the token.
+    if ctx.backend.capabilities().gated {
+        let tty_opens = agent::tty_opens();
+        match agent::gated_decrypt(agent::detect_tty(tty_opens), tty_opens) {
+            agent::GatedDecrypt::Allow => {}
+            agent::GatedDecrypt::RefuseNoTty => {
+                return Err(Error::Refused(
+                    "there is no terminal (/dev/tty cannot be opened), so gated store decrypts are off"
+                        .into(),
+                ));
+            }
+            agent::GatedDecrypt::RefuseAgent(a) => {
+                return Err(Error::Refused(format!(
+                    "an agent was detected ({a}); every decrypt of a gated store (including 'run --file') is refused with no typed-name path"
+                )));
+            }
+        }
+    }
     let mut names: Vec<Name> = Vec::new();
     for b in &plan.bindings {
         if !names.contains(&b.name) {

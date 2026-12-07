@@ -7,6 +7,7 @@ pub mod init;
 pub mod ls;
 pub mod rm;
 pub mod run;
+pub mod sign;
 pub mod store;
 
 use std::ffi::OsString;

@@ -16,6 +16,7 @@ use crate::trust::{self, TrustError};
 pub const BAKED_SOPS: Option<&str> = option_env!("SECRIT_SOPS_BIN");
 pub const BAKED_AGE_KEYGEN: Option<&str> = option_env!("SECRIT_AGE_KEYGEN_BIN");
 pub const BAKED_GPG: Option<&str> = option_env!("SECRIT_GPG_BIN");
+pub const BAKED_SSH_KEYGEN: Option<&str> = option_env!("SECRIT_SSH_KEYGEN_BIN");
 
 /// Path component sequences that mark a version-manager shim directory
 /// (v0.2 plan 8.1). A shim passes `trust::check_file` (it canonicalizes to
@@ -64,11 +65,12 @@ pub fn long_version() -> String {
         ""
     };
     format!(
-        "{}\nsops: {}\nage-keygen: {}\ngpg: {}{features}",
+        "{}\nsops: {}\nage-keygen: {}\ngpg: {}\nssh-keygen: {}{features}",
         env!("CARGO_PKG_VERSION"),
         show(BAKED_SOPS),
         show(BAKED_AGE_KEYGEN),
-        show(BAKED_GPG)
+        show(BAKED_GPG),
+        show(BAKED_SSH_KEYGEN)
     )
 }
 
@@ -162,6 +164,12 @@ pub const GPG: Program = Program {
     name: "gpg",
     config_key: "gpg",
     baked: BAKED_GPG,
+};
+
+pub const SSH_KEYGEN: Program = Program {
+    name: "ssh-keygen",
+    config_key: "ssh_keygen",
+    baked: BAKED_SSH_KEYGEN,
 };
 
 fn check_tool_path(program: Program, path: &Path, configured: bool) -> Result<PathBuf, ToolError> {

@@ -96,6 +96,21 @@ fn collect(
     } else {
         None
     };
+    let uses_gated = stores.as_ref().is_ok_and(|s| {
+        s.iter()
+            .any(|st| st.sops().is_some_and(crate::config::SopsStore::is_gated))
+    });
+    let ssh_keygen = if uses_gated {
+        tool_check(
+            &mut r,
+            tools::SSH_KEYGEN,
+            &config.tools.ssh_keygen,
+            env,
+            true,
+        )
+    } else {
+        None
+    };
     let stores = match stores {
         Ok(s) => s,
         Err(e) => {
@@ -112,10 +127,16 @@ fn collect(
         t.as_ref()
             .map_or_else(|| PathBuf::from(bare), |t| t.path.clone())
     };
-    let (sops_path, gpg_path) = (found(&sops, "sops"), found(&gpg, "gpg"));
+    let (sops_path, gpg_path, ssh_keygen_path) = (
+        found(&sops, "sops"),
+        found(&gpg, "gpg"),
+        found(&ssh_keygen, "ssh-keygen"),
+    );
     let tool = |program: tools::Program, _: &crate::config::ToolSetting| {
         Ok(if program.name == tools::GPG.name {
             gpg_path.clone()
+        } else if program.name == tools::SSH_KEYGEN.name {
+            ssh_keygen_path.clone()
         } else {
             sops_path.clone()
         })

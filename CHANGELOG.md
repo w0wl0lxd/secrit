@@ -8,6 +8,36 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- Gated `yaml-dir` store with root-owned pins, signed manifests, `secrit sign`,
+  `secrit init --gated`, and `nixosModules.default` (v0.2 plan 6.7, slice S8b; ships with
+  `touch` as the default gated level while PC/SC `session` waits for owner hardware lab
+  tests LT1–LT8):
+  - `trust::check_root_file` and `trust::check_root_dir` enforce root ownership and
+    non-group/world-writable permissions across every traversed directory and `/nix/store`
+    symlink target (with test-only `SECRIT_TEST_PIN_FILE`/`SECRIT_TEST_PIN_DIR`/
+    `SECRIT_TEST_ALLOW_USER_PIN` hooks gated strictly behind `#[cfg(feature = "test-hooks")]`).
+  - `src/pin.rs` loads `/etc/secrit/pins.toml` and `/etc/secrit/pins/<store>.toml`,
+    keyed by store name and directory `(st_dev, st_ino)` so user config cannot redirect
+    or alias a pinned directory; enforces pinned recipients, plugin binary path,
+    `min_level`, optional `attestation_digest`, and `manifest_verify_key`
+    (`BackendError::PinMismatch`, exit 3).
+  - `src/manifest.rs` implements canonical `<dir>/MANIFEST` + `<dir>/MANIFEST.sig`
+    (`ssh-keygen -Y sign`/`verify` in namespace `secrit-manifest`, `tools.ssh_keygen`,
+    `identity.manifest_sign_key`), verified before every gated read and re-signed after
+    every write.
+  - Pre-touch checks on gated `yaml-dir` stores verify pin, single YAML key `{NAME, sops}`,
+    age-only recipients equal to pin, manifest signature, file digest coverage, and no
+    stray files before any sops or plugin invocation (unwrap count == 0 on every refusal).
+  - Under agent detection (`CLAUDECODE=1`, etc.) or with no `/dev/tty`, every gated
+    decrypt (including `run --file`) is refused with exit 3; multi-name gated reads print
+    `<N> names in <store>: <N> touches` first; gated backups are enforced outside the
+    store directory.
+  - Added `secrit sign [--store NAME]`, `secrit init --gated`, gated `doctor` rows (pin,
+    recipients, plugin, manifest, `.sops.yaml` plain-key warning, level, file domain,
+    card hardening, backups — all read-only with 0 unwraps), and `nixosModules.default`
+    (`programs.secrit.pins`) with a `nixos-module` flake check.
+  - Added integration tests in `tests/gated.rs` with counting fake-plugin and fake-signer
+    wrappers.
 - macOS Keychain backend (v0.2 plan 6.5, S18):
   - Added `security-framework = "3.7.0"` under `[target.'cfg(target_os = "macos")'.dependencies]`
     (keeping Linux and `dist-linux` musl builds untouched; all 4 transitive crates are

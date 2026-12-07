@@ -49,6 +49,10 @@ pub struct WriteReport {
 
 /// What a backend can do, for the commands that adapt to it (v0.2 plan
 /// 5.2). A field joins in the slice that first reads it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent backend capability"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     /// Names with more than one segment (`a/b`) address nested keys.
@@ -59,6 +63,9 @@ pub struct Capabilities {
     /// `store --binary` writes arbitrary bytes (up to 64 KiB) without
     /// UTF-8 or control-character checks (v0.2 plan 7.3).
     pub binary_values: bool,
+    /// Whether this store is a gated store (`format = "yaml-dir"` with a
+    /// `plugin` identity, v0.2 plan 6.7).
+    pub gated: bool,
 }
 
 impl Capabilities {
@@ -203,13 +210,30 @@ pub fn open_with(
     env: &Env,
     tool: &dyn Fn(Program, &ToolSetting) -> Result<PathBuf, Error>,
 ) -> Result<Box<dyn Backend>, Error> {
+    if !matches!(&store.backend, BackendConfig::Sops(s) if s.is_gated()) {
+        let pin_set = crate::pin::load_all(&store.name)?;
+        let store_dir = match &store.backend {
+            BackendConfig::Sops(s) => Some(s.store_dir()),
+            BackendConfig::Pass(p) => Some(p.dir.as_path()),
+            BackendConfig::SecretService(_) => None,
+            #[cfg(target_os = "macos")]
+            BackendConfig::Keychain(_) => None,
+        };
+        pin_set.check_unpinned_store(&store.name, store_dir)?;
+    }
     match &store.backend {
         BackendConfig::Sops(sops) => {
             let path = tool(tools::SOPS, &config.tools.sops)?;
             if sops.is_dir() {
+                let ssh_keygen = if sops.is_gated() {
+                    Some(tool(tools::SSH_KEYGEN, &config.tools.ssh_keygen)?)
+                } else {
+                    None
+                };
                 Ok(Box::new(
                     SopsDirBackend::new(sops, path, config.lock_timeout, env)
-                        .with_store_name(&store.name),
+                        .with_store_name(&store.name)
+                        .with_ssh_keygen(ssh_keygen),
                 ))
             } else {
                 Ok(Box::new(
@@ -579,6 +603,10 @@ pub enum BackendError {
         location: Location,
         reason: &'static str,
     },
+    /// Root pin mismatch or missing/unsafe pin for a gated store (v0.2 plan
+    /// 6.7.8, S8b). Always exits 3 before any plugin unwrap.
+    #[error("pin mismatch for store '{store}': {reason}")]
+    PinMismatch { store: String, reason: String },
 }
 
 impl BackendError {
@@ -590,6 +618,7 @@ impl BackendError {
             | BackendError::Capability { .. }
             | BackendError::Unsafe { .. }
             | BackendError::ValueRefused { .. }
+            | BackendError::PinMismatch { .. }
             | BackendError::Name(_)
             | BackendError::CleartextRule { .. }
             | BackendError::Locked(_)
@@ -833,16 +862,19 @@ mod tests {
             nested_names: false,
             backups: true,
             binary_values: false,
+            gated: false,
         };
         let nested = Capabilities {
             nested_names: true,
             backups: true,
             binary_values: false,
+            gated: false,
         };
         let binary = Capabilities {
             nested_names: false,
             backups: true,
             binary_values: true,
+            gated: false,
         };
         let ab = Name::parse("a/b").unwrap();
         let e = flat.check_name(&ab, &file()).unwrap_err();

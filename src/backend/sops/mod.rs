@@ -41,6 +41,7 @@ use crate::secret::SecretValue;
 
 pub use self::dir::SopsDirBackend;
 pub use self::format::SopsFormat;
+pub use self::keys::{normalize_recipient, parse_stub, user_plain_recipients};
 pub use self::runner::MIN_SOPS;
 pub(crate) use self::runner::redact;
 #[cfg(test)]
@@ -292,6 +293,7 @@ impl Backend for SopsBackend {
             nested_names: self.format.nested_names(),
             backups: true,
             binary_values: false,
+            gated: false,
         }
     }
 

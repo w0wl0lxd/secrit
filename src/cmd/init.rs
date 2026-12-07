@@ -35,6 +35,10 @@ const DEFAULT_STORE: &str = "main";
 const MAX_RECIPIENTS_BYTES: usize = 64 * 1024;
 
 /// The flags of `secrit init`.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent CLI flag"
+)]
 #[derive(Debug)]
 pub struct InitArgs {
     /// `None`: the backend of the store in the config, else sops.
@@ -47,6 +51,13 @@ pub struct InitArgs {
     pub sops_config: Option<PathBuf>,
     pub age_key: Option<PathBuf>,
     pub write_sops_config: bool,
+    pub gated: bool,
+    pub identity_file: Option<PathBuf>,
+    pub plugin_dir: Option<PathBuf>,
+    pub host_recipient: Option<String>,
+    pub backup_recipient: Option<String>,
+    pub manifest_sign_key: Option<PathBuf>,
+    pub manifest_verify_key: Option<String>,
     pub dry_run: bool,
 }
 
@@ -120,9 +131,18 @@ fn steps(
             have.kind().name()
         )));
     }
-    if let Some(done) = other_backend_steps(kind, &config_file, existing.as_ref(), name, args, &out)
-    {
+    if let Some(done) = other_backend_steps(
+        kind,
+        &config_file,
+        existing.as_ref(),
+        name.clone(),
+        args,
+        &out,
+    ) {
         return done;
+    }
+    if args.gated {
+        return gated_init_steps(&config_file, existing.as_ref(), &name, &env, args, &out);
     }
     let store = store_config(args, store_flag, existing.as_ref())?;
     let sops_store = store.require_sops()?;
@@ -439,6 +459,52 @@ fn refuse_if_no_tty_gate() -> Result<(), Error> {
     Ok(())
 }
 
+fn resolve_pass_store(
+    existing: Option<&Config>,
+    name: &str,
+    args: &InitArgs,
+) -> Result<PassStore, Error> {
+    let configured_pass = match existing
+        .and_then(|c| c.stores.get(name))
+        .map(|s| &s.backend)
+    {
+        Some(BackendConfig::Pass(p)) => Some(p),
+        Some(other) => {
+            return Err(Error::Usage(format!(
+                "the config names store '{name}' with the {} backend; pass --store with a new name",
+                other.kind().name()
+            )));
+        }
+        None => None,
+    };
+    let absolute = |p: &Path| {
+        std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
+    };
+    match (&args.pass_dir, configured_pass) {
+        (Some(d), Some(have)) => {
+            let dir = absolute(d)?;
+            if dir != have.dir {
+                return Err(Error::Usage(format!(
+                    "the config already names store '{name}', and --pass-dir differs (the config has dir = {}); init never edits the config. Drop the flag, pass --store with a new name, or edit the config first",
+                    escape(&have.dir.to_string_lossy())
+                )));
+            }
+            Ok(have.clone())
+        }
+        (None, Some(have)) => Ok(have.clone()),
+        (Some(d), None) => Ok(PassStore {
+            dir: absolute(d)?,
+            prefix: None,
+            gnupg_home: None,
+            value: PassValue::default(),
+            pinentry: Pinentry::default(),
+        }),
+        (None, None) => Err(Error::Usage(format!(
+            "no config names store '{name}'; pass --pass-dir PATH"
+        ))),
+    }
+}
+
 /// `init` for a pass store (v0.2 plan 6.4). secrit does not create a
 /// password store: `pass init` or `gopass init` does, with its git setup.
 /// init checks the directory, the `.gpg-id` and that each recipient key is
@@ -455,51 +521,14 @@ fn pass_steps(
         || args.sops_config.is_some()
         || args.age_key.is_some()
         || args.write_sops_config
+        || args.gated
     {
         return Err(Error::Usage(
-            "--sops-file, --sops-dir, --sops-config, --age-key and --write-sops-config are for a sops store, not a pass store".into(),
+            "--sops-file, --sops-dir, --sops-config, --age-key, --write-sops-config and --gated are for a sops store, not a pass store".into(),
         ));
     }
     let env = |k: &str| std::env::var_os(k);
-    let configured = existing.and_then(|c| c.stores.get(&name));
-    let configured_pass = match configured.map(|s| &s.backend) {
-        Some(BackendConfig::Pass(p)) => Some(p),
-        Some(other) => {
-            return Err(Error::Usage(format!(
-                "the config names store '{name}' with the {} backend; pass --store with a new name",
-                other.kind().name()
-            )));
-        }
-        None => None,
-    };
-    let absolute = |p: &Path| {
-        std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
-    };
-    let store = match (&args.pass_dir, configured_pass) {
-        (Some(d), Some(have)) => {
-            let dir = absolute(d)?;
-            if dir != have.dir {
-                return Err(Error::Usage(format!(
-                    "the config already names store '{name}', and --pass-dir differs (the config has dir = {}); init never edits the config. Drop the flag, pass --store with a new name, or edit the config first",
-                    escape(&have.dir.to_string_lossy())
-                )));
-            }
-            have.clone()
-        }
-        (None, Some(have)) => have.clone(),
-        (Some(d), None) => PassStore {
-            dir: absolute(d)?,
-            prefix: None,
-            gnupg_home: None,
-            value: PassValue::default(),
-            pinentry: Pinentry::default(),
-        },
-        (None, None) => {
-            return Err(Error::Usage(format!(
-                "no config names store '{name}'; pass --pass-dir PATH"
-            )));
-        }
-    };
+    let store = resolve_pass_store(existing, &name, args)?;
     let tools_config = existing.map_or_else(ToolsConfig::default, |c| c.tools.clone());
     let lock_timeout = existing.map_or(Duration::from_secs(30), |c| c.lock_timeout);
     // When creating a new config, refuse an ungated agent with no terminal
@@ -574,6 +603,7 @@ fn secret_service_steps(
         (args.age_key.is_some(), "--age-key"),
         (args.write_sops_config, "--write-sops-config"),
         (args.format.is_some(), "--format"),
+        (args.gated, "--gated"),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
@@ -625,6 +655,295 @@ fn secret_service_steps(
     write_config(config_file, existing, &store, args, out)?;
     interrupted()?;
     out.note("next: 'secrit store NAME'; 'secret-tool lookup secrit-name NAME' reads it too");
+    Ok(())
+}
+
+struct GatedInitInput {
+    stub_path: PathBuf,
+    plugin_name: String,
+    dir: PathBuf,
+    plugin_dir: PathBuf,
+    recipients: Vec<String>,
+    sign_key: Option<PathBuf>,
+    verify_key: String,
+}
+
+fn validate_gated_init_args(
+    name: &str,
+    env: &Env,
+    args: &InitArgs,
+    out: &Out,
+) -> Result<GatedInitInput, Error> {
+    if args.format.is_some_and(|f| f != SopsFormat::YamlDir) {
+        return Err(Error::Usage(
+            "--gated requires format = \"yaml-dir\" (omit --format or pass --format yaml-dir)"
+                .into(),
+        ));
+    }
+    if args.sops_file.is_some() {
+        return Err(Error::Usage(
+            "--gated uses a yaml-dir store; pass --sops-dir PATH, not --sops-file".into(),
+        ));
+    }
+    if !args.dry_run {
+        refuse_if_no_tty_gate()?;
+    }
+    let Some(raw_stub) = &args.identity_file else {
+        out.note(
+            "generate a YubiKey PIV slot first (secrit never hands /dev/tty to a child):\n  age-plugin-yubikey --generate --touch-policy always --pin-policy never -o ~/.config/secrit/yubikey.identity",
+        );
+        return Err(Error::Failed(
+            "missing --identity-file STUB; generate the token stub first and re-run with --identity-file"
+                .into(),
+        ));
+    };
+    let absolute = |p: &Path| {
+        std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
+    };
+    let stub_path = absolute(raw_stub)?;
+    let dir = match &args.sops_dir {
+        Some(d) => absolute(d)?,
+        None => {
+            return Err(Error::Usage(
+                "--gated requires --sops-dir PATH for the yaml-dir store directory".into(),
+            ));
+        }
+    };
+    let plugin_dir = match &args.plugin_dir {
+        Some(d) => absolute(d)?,
+        None => {
+            return Err(Error::Usage(
+                "--gated requires --plugin-dir PATH (directory holding age-plugin-* executables)"
+                    .into(),
+            ));
+        }
+    };
+    let host_r = require_recipient(
+        args.host_recipient.as_deref(),
+        "--gated requires --host-recipient R (a root-only host key for sops-nix at boot)",
+    )?;
+    let backup_r = require_recipient(
+        args.backup_recipient.as_deref(),
+        "--gated requires --backup-recipient R (6.7.2 rule 8: a backup recipient is required; there is no --no-backup)",
+    )?;
+    let stub_text = std::fs::read_to_string(&stub_path).map_err(|e| {
+        Error::Failed(format!(
+            "read identity stub {}: {e}",
+            escape_path(&stub_path)
+        ))
+    })?;
+    let stub = crate::backend::sops::parse_stub(&stub_text)
+        .map_err(|r| Error::Refused(format!("refusing stub {}: {r}", escape_path(&stub_path))))?;
+    let token_r = stub.recipient.as_deref().ok_or_else(|| {
+        Error::Refused(format!(
+            "identity stub {} has no '# Recipient:' comment line",
+            escape_path(&stub_path)
+        ))
+    })?;
+    let recipients =
+        checked_gated_recipients(env, args.age_key.as_deref(), [token_r, host_r, backup_r])?;
+    let _ = crate::pin::load_all(name)?;
+    let sign_key = args
+        .manifest_sign_key
+        .as_deref()
+        .map(absolute)
+        .transpose()?;
+    let verify_key =
+        resolve_init_verify_key(args.manifest_verify_key.as_deref(), sign_key.as_deref());
+    Ok(GatedInitInput {
+        stub_path,
+        plugin_name: stub.plugin,
+        dir,
+        plugin_dir,
+        recipients,
+        sign_key,
+        verify_key,
+    })
+}
+
+fn require_recipient<'a>(raw: Option<&'a str>, msg: &str) -> Result<&'a str, Error> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::Usage(msg.into()))
+}
+
+fn checked_gated_recipients(
+    env: &Env,
+    extra_age_key: Option<&Path>,
+    raw: [&str; 3],
+) -> Result<Vec<String>, Error> {
+    let plain = crate::backend::sops::user_plain_recipients(env, extra_age_key);
+    let mut recipients: Vec<String> = raw.into_iter().map(str::to_owned).collect();
+    for r in &recipients {
+        if plain.contains(&crate::backend::sops::normalize_recipient(r)) {
+            return Err(Error::Refused(
+                "refusing plain user key as recipient of a gated store (6.7.2 rule 4): remove the default age key or SSH key from recipients"
+                    .into(),
+            ));
+        }
+    }
+    recipients.sort();
+    recipients.dedup();
+    Ok(recipients)
+}
+
+/// `secrit init --gated` (v0.2 plan 6.7.9): set up a gated `yaml-dir` store.
+fn gated_init_steps(
+    config_file: &Path,
+    existing: Option<&Config>,
+    name: &str,
+    env: &Env,
+    args: &InitArgs,
+    out: &Out,
+) -> Result<(), Error> {
+    let input = validate_gated_init_args(name, env, args, out)?;
+
+    if !args.dry_run {
+        super::write_gate(
+            |agent| {
+                format!(
+                    "an agent runs secrit ({agent}). init --gated will set up {} with recipients {}. To set up store '{}', type the store name: ",
+                    escape_path(&input.dir),
+                    input.recipients.join(", "),
+                    escape(name)
+                )
+            },
+            name,
+        )?;
+    }
+
+    if input.dir.exists() {
+        out.note(&format!(
+            "store directory {} exists; unchanged",
+            escape_path(&input.dir)
+        ));
+    } else {
+        out.step(&format!(
+            "create the gated store directory {} (mode 0700)",
+            escape_path(&input.dir)
+        ));
+        if !args.dry_run {
+            make_dir(&input.dir)?;
+        }
+    }
+
+    if let Some(sk) = &input.sign_key {
+        sign_initial_empty_manifest(&input.dir, name, sk, existing, env, args, out)?;
+    }
+
+    let store = StoreConfig {
+        name: name.to_owned(),
+        wire_hint: false,
+        backend: BackendConfig::Sops(SopsStore {
+            file: input.dir.clone(),
+            format: Some(SopsFormat::YamlDir),
+            sops_config: None,
+            age_key_file: None,
+            keys: crate::config::SopsKeys {
+                identity: Some(crate::config::Identity::Plugin {
+                    stub: input.stub_path,
+                    dir: input.plugin_dir.clone(),
+                    level: Some(crate::config::Level::Touch),
+                    touch_timeout_secs: crate::config::DEFAULT_TOUCH_TIMEOUT_SECS,
+                    manifest_sign_key: input.sign_key,
+                }),
+                ..crate::config::SopsKeys::default()
+            },
+        }),
+    };
+    write_config(config_file, existing, &store, args, out)?;
+
+    let plugin_bin = input
+        .plugin_dir
+        .join(format!("age-plugin-{}", input.plugin_name));
+    let pin_snippet = crate::pin::nix_pin_snippet(
+        name,
+        &input.dir,
+        &input.recipients,
+        &plugin_bin,
+        crate::config::Level::Touch,
+        None,
+        &input.verify_key,
+    );
+    out.note("add this root-owned pin to your NixOS configuration (or /etc/secrit/pins.toml):");
+    print!("{pin_snippet}");
+    out.note(
+        "card hardening (6.7.9): ensure your YubiKey management key is not PIN-protected ('ykman piv access change-management-key' without --protect) and your PUK differs from your PIN ('ykman piv access change-puk')",
+    );
+    out.note(
+        "note: this build defaults to level = \"touch\" (PIN never, touch always); level = \"session\" (PC/SC) waits for owner hardware lab tests LT1-LT8",
+    );
+    Ok(())
+}
+
+fn resolve_init_verify_key(explicit: Option<&str>, sign_key: Option<&Path>) -> String {
+    if let Some(k) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return k.to_owned();
+    }
+    if let Some(sk) = sign_key {
+        let mut pub_os = sk.as_os_str().to_owned();
+        pub_os.push(".pub");
+        let pub_path = PathBuf::from(pub_os);
+        if let Ok(text) = std::fs::read_to_string(&pub_path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    "sk-ssh-ed25519@openssh.com AAAA... # replace with your manifest signing public key".into()
+}
+
+fn sign_initial_empty_manifest(
+    dir: &Path,
+    store_name: &str,
+    sign_key: &Path,
+    existing: Option<&Config>,
+    env: &Env,
+    args: &InitArgs,
+    out: &Out,
+) -> Result<(), Error> {
+    if dir.join(crate::manifest::MANIFEST_FILE).exists() {
+        out.note("MANIFEST already exists; unchanged");
+        return Ok(());
+    }
+    out.step(&format!(
+        "sign initial empty manifest in {}",
+        escape_path(dir)
+    ));
+    if args.dry_run {
+        return Ok(());
+    }
+    let tools_cfg = existing.map_or_else(ToolsConfig::default, |c| c.tools.clone());
+    let ssh_keygen = tools::resolve(
+        tools::SSH_KEYGEN,
+        &tools_cfg.ssh_keygen,
+        env("PATH").as_deref(),
+    )?;
+    let empty = crate::manifest::Manifest {
+        store: store_name.to_owned(),
+        counter: 1,
+        entries: std::collections::BTreeMap::new(),
+    };
+    let bytes = crate::manifest::serialize(&empty);
+    let sig = crate::manifest::sign_manifest_bytes(
+        &bytes,
+        sign_key,
+        &ssh_keygen.path,
+        Duration::from_secs(crate::config::DEFAULT_TOUCH_TIMEOUT_SECS),
+        store_name,
+    )?;
+    let dir_fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        dir,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| Error::Failed(format!("open {}: {e}", dir.display())))?;
+    crate::manifest::write_manifest_and_sig(&dir_fd, dir, &bytes, &sig)?;
     Ok(())
 }
 
@@ -828,6 +1147,7 @@ fn keychain_steps(
         (args.age_key.is_some(), "--age-key"),
         (args.write_sops_config, "--write-sops-config"),
         (args.format.is_some(), "--format"),
+        (args.gated, "--gated"),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
@@ -1377,6 +1697,19 @@ struct NewStore<'a> {
     service: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     keychain: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<NewIdentity<'a>>,
+}
+
+#[derive(Serialize)]
+struct NewIdentity<'a> {
+    kind: &'static str,
+    stub: &'a Path,
+    plugin_dir: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_sign_key: Option<&'a Path>,
 }
 
 fn write_config(
@@ -1425,17 +1758,36 @@ fn new_stores<'a>(
     args: &InitArgs,
 ) -> std::collections::BTreeMap<&'a str, NewStore<'a>> {
     let new = match &store.backend {
-        BackendConfig::Sops(sops) if sops.is_dir() => NewStore {
-            backend: "sops",
-            file: None,
-            format: sops.format.map(SopsFormat::name),
-            sops_config: args.sops_config.as_ref().and(sops.sops_config.as_deref()),
-            age_key_file: args.age_key.as_ref().and(sops.age_key_file.as_deref()),
-            dir: Some(&sops.file),
-            collection: None,
-            service: None,
-            keychain: None,
-        },
+        BackendConfig::Sops(sops) if sops.is_dir() => {
+            let identity = match &sops.keys.identity {
+                Some(crate::config::Identity::Plugin {
+                    stub,
+                    dir,
+                    level,
+                    manifest_sign_key,
+                    ..
+                }) => Some(NewIdentity {
+                    kind: "plugin",
+                    stub,
+                    plugin_dir: dir,
+                    level: level.map(crate::config::Level::as_str),
+                    manifest_sign_key: manifest_sign_key.as_deref(),
+                }),
+                _ => None,
+            };
+            NewStore {
+                backend: "sops",
+                file: None,
+                format: sops.format.map(SopsFormat::name),
+                sops_config: args.sops_config.as_ref().and(sops.sops_config.as_deref()),
+                age_key_file: args.age_key.as_ref().and(sops.age_key_file.as_deref()),
+                dir: Some(&sops.file),
+                collection: None,
+                service: None,
+                keychain: None,
+                identity,
+            }
+        }
         BackendConfig::Sops(sops) => NewStore {
             backend: "sops",
             file: Some(&sops.file),
@@ -1446,6 +1798,7 @@ fn new_stores<'a>(
             collection: None,
             service: None,
             keychain: None,
+            identity: None,
         },
         BackendConfig::Pass(pass) => NewStore {
             backend: "pass",
@@ -1457,6 +1810,7 @@ fn new_stores<'a>(
             collection: None,
             service: None,
             keychain: None,
+            identity: None,
         },
         BackendConfig::SecretService(ss) => NewStore {
             backend: "secret-service",
@@ -1468,6 +1822,7 @@ fn new_stores<'a>(
             collection: Some(&ss.collection),
             service: None,
             keychain: None,
+            identity: None,
         },
         #[cfg(target_os = "macos")]
         BackendConfig::Keychain(kc) => NewStore {
@@ -1480,6 +1835,7 @@ fn new_stores<'a>(
             collection: None,
             service: Some(&kc.service),
             keychain: kc.keychain.as_deref(),
+            identity: None,
         },
     };
     let mut stores = std::collections::BTreeMap::new();

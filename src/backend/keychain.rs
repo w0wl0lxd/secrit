@@ -441,6 +441,7 @@ impl Backend for KeychainBackend {
             nested_names: true,
             backups: false,
             binary_values: false,
+            gated: false,
         }
     }
 

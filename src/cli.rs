@@ -146,10 +146,33 @@ pub enum Command {
         /// Create a .sops.yaml when none exists (never edits one)
         #[arg(long)]
         write_sops_config: bool,
+        /// Set up a gated yaml-dir store (v0.2 plan 6.7.9); needs --identity-file, --host-recipient, --backup-recipient, --plugin-dir and --sops-dir
+        #[arg(long)]
+        gated: bool,
+        /// Gated store: plugin identity stub file (generated with 'age-plugin-yubikey --generate')
+        #[arg(long, value_name = "PATH", requires = "gated")]
+        identity_file: Option<PathBuf>,
+        /// Gated store: directory holding age-plugin-* executables
+        #[arg(long, value_name = "PATH", requires = "gated")]
+        plugin_dir: Option<PathBuf>,
+        /// Gated store: root-only host age recipient used by sops-nix at boot (never a plain user key)
+        #[arg(long, value_name = "RECIPIENT", requires = "gated")]
+        host_recipient: Option<String>,
+        /// Gated store: required backup age recipient (6.7.2 rule 8; no --no-backup)
+        #[arg(long, value_name = "RECIPIENT", requires = "gated")]
+        backup_recipient: Option<String>,
+        /// Gated store: SSH signing key file used to sign MANIFEST (optional; required to sign initial manifest)
+        #[arg(long, value_name = "PATH", requires = "gated")]
+        manifest_sign_key: Option<PathBuf>,
+        /// Gated store: SSH public key or allowed-signers line placed in the root pin's manifest_verify_key
+        #[arg(long, value_name = "KEY", requires = "gated")]
+        manifest_verify_key: Option<String>,
         /// Print the plan and change nothing
         #[arg(long)]
         dry_run: bool,
     },
+    /// Sign the manifest of a gated yaml-dir store (one signing touch)
+    Sign,
     /// Check the setup; read-only, decrypts nothing
     Doctor {
         /// Print the result as JSON

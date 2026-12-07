@@ -352,6 +352,16 @@ manifest:
   names, byte sizes, SHA-256 prefixes, and recipient checks; requires the write gate
   (typed store name under agent detection, refused with no `/dev/tty`); re-hashes under
   the manifest lock; and signs with 1 touch.
+- **`secrit seal NAME [--store X] [--recipients FILE] [--out PATH] [--multiline] [--raw]`**
+  produces one per-name `yaml-dir` sops file (`{NAME: value}`) from stdin using explicit
+  age recipients from `--recipients FILE` (trusted file, one age recipient per line with
+  `#` comments) or from the root-owned pin of `--store X`, never from `.sops.yaml` or
+  store metadata. It needs no decryption identity, no `/dev/tty`, no write gate, and 0
+  touches (so it works in CI and remote producers). Binary values are refused (exit 3)
+  because sops binary files have no key-path name binding. Output goes to stdout, or to a
+  new file at `--out PATH` created with `O_CREAT | O_EXCL | O_NOFOLLOW` (mode `0600`;
+  never overwrites an existing file or follows a symlink, T62). A sealed file placed in a
+  gated store directory is refused on read until `secrit sign` covers it.
 - **`secrit init --gated`** sets up a gated store (`--identity-file`, `--plugin-dir`,
   `--host-recipient`, `--backup-recipient`, `--sops-dir`, optional `--manifest-sign-key`),
   refuses plain user keys and missing backup recipients, signs an initial empty manifest,
@@ -760,6 +770,8 @@ not one that lands after it.
 | pass layout store (`backend = "pass"`) | Not in v0.1 | Works on this branch (v0.2, S11) |
 | `run` (memfd, masking) | Works on Linux (v0.2, S13) | `--file` needs Linux |
 | `generate` (unbiased CSPRNG, charsets, `--bytes`) | Not in v0.1 | Works on this branch (v0.2, S14) |
+| `seal` (encrypt-only per-name YAML, CI/headless) | Not in v0.1 | Works on this branch (v0.2, S8c) |
+| `sign` (signed manifest for gated `yaml-dir`) | Not in v0.1 | Works on this branch (v0.2, S8b) |
 | `--clip` (clipboard) | Not in v0.1 | v0.2, optional (Q4) |
 
 ## Develop

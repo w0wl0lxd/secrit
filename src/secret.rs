@@ -144,6 +144,14 @@ pub fn read_value(name: &Name, mode: InputMode) -> Result<SecretValue, InputErro
     }
 }
 
+/// Read the value strictly from stdin without opening `/dev/tty` (used by
+/// `secrit seal`, which needs no terminal and must work with `no_tty()`).
+pub fn read_stdin(mode: InputMode) -> Result<SecretValue, InputError> {
+    let stdin = io::stdin();
+    let mut wait = || tty::wait_readable(io::stdin()).map_err(InputError::from);
+    read_piped(&mut FdReader(stdin.as_fd()), mode, &mut wait)
+}
+
 /// `read(2)` with no buffer of its own. std's stdin `BufReader` keeps up to
 /// 8 KiB of a value in a buffer that is never wiped (REG-2).
 #[derive(Debug)]

@@ -284,7 +284,7 @@ impl SopsDirBackend {
             let store = self.file_store(&name)?;
             let snap = store.read_in(dir_fd, false)?;
             let path = self.entry_path(&name);
-            let doc = self.check_yaml_dir_doc(&name, &snap.bytes, &path)?;
+            let doc = Self::check_yaml_dir_doc(&name, &snap.bytes, &path)?;
             self.check_gated_recipients(&doc.meta, pin, &path)?;
             let digest = manifest::sha256_hex(&snap.bytes);
             out.insert(raw, (snap.bytes.len() as u64, digest));
@@ -747,39 +747,8 @@ impl SopsDirBackend {
 
     /// Parse and validate a single `yaml-dir` file against its expected
     /// `name` BEFORE any sops run (T67: name binding).
-    fn check_yaml_dir_doc(
-        &self,
-        name: &Name,
-        bytes: &[u8],
-        path: &Path,
-    ) -> Result<SopsDoc, BackendError> {
-        let doc = self.format.parse(bytes, path)?;
-        // Must contain exactly one key, and that key must equal `name`.
-        if doc.entries.len() != 1 || !doc.entries.contains_key(name.as_str()) {
-            let found: Vec<String> = doc.entries.keys().map(|k| escape(k).into_owned()).collect();
-            return Err(BackendError::Unsafe {
-                path: path.to_path_buf(),
-                reason: format!(
-                    "expected a single YAML key '{}' matching the file name, found [{}]; refusing before decrypt (name-binding check)",
-                    name,
-                    found.join(", ")
-                ),
-            });
-        }
-        let val = &doc.entries[name.as_str()];
-        if let Some(kind) = non_string_kind(val) {
-            return Err(BackendError::NotString {
-                name: name.to_string(),
-                kind,
-            });
-        }
-        if has_plaintext(val) {
-            return Err(BackendError::CleartextRule {
-                path: path.to_path_buf(),
-                reason: format!("entry '{name}' is not encrypted"),
-            });
-        }
-        Ok(doc)
+    fn check_yaml_dir_doc(name: &Name, bytes: &[u8], path: &Path) -> Result<SopsDoc, BackendError> {
+        validate_yaml_dir_doc(name, bytes, path)
     }
 
     /// Parse and validate a binary sops file's outer JSON envelope without
@@ -1070,18 +1039,9 @@ impl SopsDirBackend {
     ) -> Result<Vec<u8>, BackendError> {
         let entry_path = self.entry_path(name);
         let expected_recips = self.resolve_yaml_dir_recipients(name, existing_meta)?;
-        let json_val = value
-            .to_json_string()
-            .map_err(|_| self.validation(Some(name), "the value is not UTF-8"))?;
+        let target = self.target(Some(name));
+        let (json_doc, json_val) = build_yaml_dir_json_doc(name, value, &target)?;
         let inner = &json_val[1..json_val.len() - 1];
-        // Build `{"NAME":<json_val>}` in a Zeroizing buffer sized once.
-        let mut json_doc =
-            Zeroizing::new(Vec::with_capacity(name.as_str().len() + json_val.len() + 6));
-        json_doc.extend_from_slice(b"{\"");
-        json_doc.extend_from_slice(name.as_str().as_bytes());
-        json_doc.extend_from_slice(b"\":");
-        json_doc.extend_from_slice(&json_val);
-        json_doc.extend_from_slice(b"}\n");
 
         let ephemeral = EphemeralAgeKey::generate()?;
         // Place plugin recipients (`age1<plugin>1...`) before native `age1...`
@@ -1096,7 +1056,6 @@ impl SopsDirBackend {
         });
         all_recips.push(ephemeral.recipient.clone());
 
-        let target = self.target(Some(name));
         let secrets = [value.expose(), inner];
         let encrypted =
             self.runner
@@ -1119,26 +1078,7 @@ impl SopsDirBackend {
         let stripped = strip_yaml_age_recipient(&encrypted, &ephemeral.recipient)
             .map_err(|reason| self.validation(Some(name), reason))?;
 
-        // Validate the final file: single key == name, encrypted string,
-        // and exact expected recipient set (no ephemeral recipient left).
-        let final_doc = self.check_yaml_dir_doc(name, &stripped, &entry_path)?;
-        if !is_encrypted_string(&final_doc.entries[name.as_str()]) {
-            return Err(self.validation(
-                Some(name),
-                format!("'{name}' is not stored as an encrypted string"),
-            ));
-        }
-        let final_recips = age_only_recipients(&final_doc.meta).ok_or_else(|| {
-            self.validation(Some(name), "final yaml-dir file has invalid recipients")
-        })?;
-        let expected_set: BTreeSet<&str> = expected_recips.iter().map(String::as_str).collect();
-        let final_set: BTreeSet<&str> = final_recips.iter().map(String::as_str).collect();
-        if final_set != expected_set {
-            return Err(self.validation(
-                Some(name),
-                "final recipients differ from expected recipients after removing the one-time stanza",
-            ));
-        }
+        verify_yaml_dir_output(name, &stripped, &entry_path, &expected_recips, &target)?;
         Ok(stripped)
     }
 
@@ -1212,7 +1152,7 @@ impl SopsDirBackend {
         let snap = store.read_in(dir_fd, true)?;
         let old_doc = match self.format {
             SopsFormat::Binary => self.check_binary_doc(&snap.bytes, file)?,
-            SopsFormat::YamlDir => self.check_yaml_dir_doc(name, &snap.bytes, file)?,
+            SopsFormat::YamlDir => Self::check_yaml_dir_doc(name, &snap.bytes, file)?,
             _ => unreachable!(),
         };
         let final_bytes = self.build_entry(name, value, Some(&old_doc.meta), runtime_dir)?;
@@ -1340,7 +1280,7 @@ impl SopsDirBackend {
         })?;
         // T67: verify name binding on yaml-dir before backup/remove.
         if self.format == SopsFormat::YamlDir {
-            self.check_yaml_dir_doc(name, &snap.bytes, file)?;
+            Self::check_yaml_dir_doc(name, &snap.bytes, file)?;
         }
         let current = store.read_in(dir_fd, true).map_err(|e| match e {
             BackendError::NoStoreFile(_) => self.missing_error(name),
@@ -1485,7 +1425,7 @@ impl Backend for SopsDirBackend {
             }
             SopsFormat::YamlDir => {
                 let existing_meta = if let Some(snap) = snap {
-                    let doc = self.check_yaml_dir_doc(name, &snap.bytes, &entry_path)?;
+                    let doc = Self::check_yaml_dir_doc(name, &snap.bytes, &entry_path)?;
                     Some(doc.meta)
                 } else {
                     None
@@ -1527,7 +1467,7 @@ impl Backend for SopsDirBackend {
             })?;
         if self.format == SopsFormat::YamlDir {
             let path = self.entry_path(name);
-            let doc = self.check_yaml_dir_doc(name, &snap.bytes, &path)?;
+            let doc = Self::check_yaml_dir_doc(name, &snap.bytes, &path)?;
             if let Some(pin) = &gated_pin {
                 self.check_gated_recipients(&doc.meta, pin, &path)?;
             }
@@ -1552,7 +1492,7 @@ impl Backend for SopsDirBackend {
             let path = self.entry_path(n);
             let doc = match self.format {
                 SopsFormat::Binary => self.check_binary_doc(&snap.bytes, &path)?,
-                SopsFormat::YamlDir => self.check_yaml_dir_doc(n, &snap.bytes, &path)?,
+                SopsFormat::YamlDir => Self::check_yaml_dir_doc(n, &snap.bytes, &path)?,
                 _ => unreachable!(),
             };
             if let Some((pin, effective, manifest)) = &gated_state {
@@ -2705,6 +2645,163 @@ fn strip_yaml_age_recipient(bytes: &[u8], recipient: &str) -> Result<Vec<u8>, St
 
 fn leading_spaces(s: &str) -> usize {
     s.bytes().take_while(|&b| b == b' ').count()
+}
+
+/// Check `yaml-dir` name rules: one segment only, not reserved `sops`, and no
+/// `_unencrypted` suffix (v0.2 plan 6.1.6, 6.7.10).
+pub fn check_yaml_dir_seal_name(name: &Name) -> Result<(), BackendError> {
+    if name.is_nested() {
+        return Err(BackendError::Capability {
+            location: Location::File(PathBuf::from(format!("{name}.yaml"))),
+            what: "nested names (a name with '/')",
+        });
+    }
+    SopsDirBackend::check_yaml_dir_name(name)
+}
+
+/// Parse and validate a single `yaml-dir` document against its expected
+/// `name` BEFORE any decrypt (T67: name binding).
+fn validate_yaml_dir_doc(name: &Name, bytes: &[u8], path: &Path) -> Result<SopsDoc, BackendError> {
+    let doc = SopsFormat::YamlDir.parse(bytes, path)?;
+    if doc.entries.len() != 1 || !doc.entries.contains_key(name.as_str()) {
+        let found: Vec<String> = doc.entries.keys().map(|k| escape(k).into_owned()).collect();
+        return Err(BackendError::Unsafe {
+            path: path.to_path_buf(),
+            reason: format!(
+                "expected a single YAML key '{}' matching the file name, found [{}]; refusing before decrypt (name-binding check)",
+                name,
+                found.join(", ")
+            ),
+        });
+    }
+    let val = &doc.entries[name.as_str()];
+    if let Some(kind) = non_string_kind(val) {
+        return Err(BackendError::NotString {
+            name: name.to_string(),
+            kind,
+        });
+    }
+    if has_plaintext(val) {
+        return Err(BackendError::CleartextRule {
+            path: path.to_path_buf(),
+            reason: format!("entry '{name}' is not encrypted"),
+        });
+    }
+    Ok(doc)
+}
+
+/// Pair of zeroized JSON buffers: the full `{"NAME":...}\n` document and the
+/// encoded JSON string value.
+type ZeroizedJsonPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
+/// Build the single-key JSON input `{"NAME":<json_string>}\n` inside a
+/// zeroized buffer so `sops encrypt --input-type json --output-type yaml`
+/// binds the value to `name`.
+fn build_yaml_dir_json_doc(
+    name: &Name,
+    value: &SecretValue,
+    target: &Target,
+) -> Result<ZeroizedJsonPair, BackendError> {
+    let json_val = value
+        .to_json_string()
+        .map_err(|_| BackendError::Validation {
+            target: target.clone(),
+            reason: "the value is not UTF-8".into(),
+        })?;
+    let mut json_doc = Zeroizing::new(Vec::with_capacity(name.as_str().len() + json_val.len() + 6));
+    json_doc.extend_from_slice(b"{\"");
+    json_doc.extend_from_slice(name.as_str().as_bytes());
+    json_doc.extend_from_slice(b"\":");
+    json_doc.extend_from_slice(&json_val);
+    json_doc.extend_from_slice(b"}\n");
+    Ok((json_doc, json_val))
+}
+
+/// Validate a freshly produced `yaml-dir` ciphertext: single top-level key
+/// equal to `name`, encrypted string value, and age-only recipients equal to
+/// `expected_recips`.
+fn verify_yaml_dir_output(
+    name: &Name,
+    bytes: &[u8],
+    path: &Path,
+    expected_recips: &[String],
+    target: &Target,
+) -> Result<(), BackendError> {
+    let final_doc = validate_yaml_dir_doc(name, bytes, path)?;
+    if !is_encrypted_string(&final_doc.entries[name.as_str()]) {
+        return Err(BackendError::Validation {
+            target: target.clone(),
+            reason: format!("'{name}' is not stored as an encrypted string"),
+        });
+    }
+    let final_recips =
+        age_only_recipients(&final_doc.meta).ok_or_else(|| BackendError::Validation {
+            target: target.clone(),
+            reason: "final yaml-dir file has invalid recipients".into(),
+        })?;
+    let expected_set: BTreeSet<&str> = expected_recips.iter().map(String::as_str).collect();
+    let final_set: BTreeSet<&str> = final_recips.iter().map(String::as_str).collect();
+    if final_set != expected_set {
+        return Err(BackendError::Validation {
+            target: target.clone(),
+            reason: "final recipients differ from expected recipients".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Encrypt `name` = `value` as a per-name `yaml-dir` sops document to explicit
+/// age `recipients` with `--config /dev/null` and no decryption identity
+/// (`secrit seal`, v0.2 plan 6.7.10, slice S8c).
+///
+/// Never reads `.sops.yaml`, never requires a decryption key or `/dev/tty`,
+/// and validates that the produced YAML has exact keys `{NAME, sops}` and
+/// exact age-only `recipients`.
+pub fn seal_yaml_entry(
+    sops: PathBuf,
+    plugin_dir: Option<PathBuf>,
+    name: &Name,
+    value: &SecretValue,
+    recipients: &[String],
+    out_label: &Path,
+) -> Result<Vec<u8>, BackendError> {
+    check_yaml_dir_seal_name(name)?;
+    if recipients.is_empty() {
+        return Err(BackendError::Unsafe {
+            path: out_label.to_path_buf(),
+            reason: "recipients must not be empty".into(),
+        });
+    }
+    let target = Target {
+        location: Location::File(out_label.to_path_buf()),
+        name: Some(name.clone()),
+    };
+    let (json_doc, json_val) = build_yaml_dir_json_doc(name, value, &target)?;
+    let inner = &json_val[1..json_val.len() - 1];
+    let secrets = [value.expose(), inner];
+    let runner = Runner::new(
+        sops,
+        None,
+        KeySources::encrypt_only(plugin_dir),
+        PathBuf::from("/"),
+    );
+    // Place plugin recipients (`age1<plugin>1...`) before native `age1...`
+    // recipients so `sops decrypt` tries the token stanza first.
+    let mut ordered_recips = recipients.to_vec();
+    ordered_recips.sort_by_key(|r| {
+        let is_plugin = r
+            .strip_prefix("age1")
+            .is_some_and(|rest| rest.contains('1'));
+        (!is_plugin, r.clone())
+    });
+    let encrypted =
+        runner.encrypt_yaml_age(&ordered_recips, &json_doc, target.clone(), &secrets)?;
+    drop(json_doc);
+    drop(json_val);
+
+    let out = encrypted.to_vec();
+    verify_yaml_dir_output(name, &out, out_label, recipients, &target)?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

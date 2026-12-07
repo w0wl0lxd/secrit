@@ -39,9 +39,11 @@ use crate::paths;
 use crate::report::Report;
 use crate::secret::SecretValue;
 
-pub use self::dir::SopsDirBackend;
+pub use self::dir::{SopsDirBackend, check_yaml_dir_seal_name, seal_yaml_entry};
 pub use self::format::SopsFormat;
-pub use self::keys::{normalize_recipient, parse_stub, user_plain_recipients};
+pub use self::keys::{
+    bech32_decode, fido2_hmac_version, normalize_recipient, parse_stub, user_plain_recipients,
+};
 pub use self::runner::MIN_SOPS;
 pub(crate) use self::runner::redact;
 #[cfg(test)]

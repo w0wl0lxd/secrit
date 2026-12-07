@@ -351,17 +351,19 @@ fn validate_raw_pin(name: &str, raw: RawStorePin, source: &Path) -> Result<Store
 
 /// Device and inode pair of `path`, following symlinks (or `None` if `path`
 /// cannot be stated).
-fn dev_ino(path: &Path) -> Option<(u64, u64)> {
+#[must_use]
+pub fn dev_ino(path: &Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
 }
 
-fn check_pinned_plugin_exec(
+/// Validate a pinned plugin binary: it must pass [`trust::check_root_file`]
+/// and have the owner-execute bit set. Returns its canonical path and
+/// `(st_dev, st_ino)`.
+pub fn check_pinned_plugin_binary(
     store_name: &str,
     pin_plugin: &Path,
-    plugin_dir: &Path,
-    stub_plugin: &str,
-) -> Result<(), BackendError> {
+) -> Result<(PathBuf, (u64, u64)), BackendError> {
     let canon_pin_plugin = trust::check_root_file(pin_plugin).map_err(|e| {
         pin_err(
             store_name,
@@ -390,7 +392,20 @@ fn check_pinned_plugin_exec(
             ),
         ));
     }
-    let invoked = plugin_dir.join(format!("age-plugin-{stub_plugin}"));
+    Ok((canon_pin_plugin, (pin_meta.dev(), pin_meta.ino())))
+}
+
+/// Verify that `pin_plugin` is a valid root-owned executable and that
+/// `<plugin_dir>/age-plugin-<plugin_name>` passes [`trust::check_executable`]
+/// and resolves to the exact same `(st_dev, st_ino)` as `pin_plugin`.
+pub fn check_pinned_plugin_exec(
+    store_name: &str,
+    pin_plugin: &Path,
+    plugin_dir: &Path,
+    plugin_name: &str,
+) -> Result<(), BackendError> {
+    let (canon_pin_plugin, pin_id) = check_pinned_plugin_binary(store_name, pin_plugin)?;
+    let invoked = plugin_dir.join(format!("age-plugin-{plugin_name}"));
     let canon_invoked = trust::check_executable(&invoked).map_err(|e| {
         pin_err(
             store_name,
@@ -410,7 +425,7 @@ fn check_pinned_plugin_exec(
             ),
         )
     })?;
-    if (invoked_meta.dev(), invoked_meta.ino()) != (pin_meta.dev(), pin_meta.ino()) {
+    if (invoked_meta.dev(), invoked_meta.ino()) != pin_id {
         return Err(pin_err(
             store_name,
             format!(

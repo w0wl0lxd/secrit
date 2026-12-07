@@ -8,7 +8,6 @@ pub mod ls;
 pub mod rm;
 pub mod run;
 pub mod store;
-pub mod wire;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -170,7 +169,7 @@ pub fn interrupted() -> Result<(), Error> {
 }
 
 /// Whether `r` is a git query that a signal stopped.
-fn git_interrupted<T>(r: &Result<T, crate::git::GitError>) -> Result<(), Error> {
+pub(crate) fn git_interrupted<T>(r: &Result<T, crate::git::GitError>) -> Result<(), Error> {
     match r {
         Err(crate::git::GitError::Interrupted(_)) => Err(Error::Interrupted),
         _ => Ok(()),

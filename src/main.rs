@@ -25,6 +25,7 @@ mod testhook;
 mod tools;
 mod trust;
 mod tty;
+mod wire;
 
 use std::process::ExitCode;
 
@@ -270,8 +271,17 @@ fn dispatch_simple(
             name,
             owner,
             format,
+            user,
         } => run_named(&name, ctx_for, |c, n| {
-            cmd::wire::run(c, n, owner.as_deref(), format)
+            wire::run(
+                c,
+                n,
+                wire::WireArgs {
+                    owner: owner.as_deref(),
+                    format,
+                    user,
+                },
+            )
         }),
         Command::Completions { shell } => {
             completions(shell);

@@ -191,7 +191,8 @@ cannot start with `sops_`, because sops keeps its own data in those lines. secri
 refuses any other name with exit 3 before it reads a value. A value keeps its exact
 bytes, and a newline in it is stored as `\n` on one line. `sops exec-env FILE 'COMMAND'`
 runs a command with the values as environment variables. sops-nix gives a dotenv file to
-a consumer only as one whole file, so `secrit wire` refuses a dotenv store.
+a consumer only as one whole file, so sops-nix wire targets (`nix`, `hm`, `env`,
+`systemd`) refuse a dotenv store; `--format dotenv` prints `sops exec-env FILE 'CMD'`.
 
 **INI stores.** An INI store holds `[section]` headers and one `KEY = value` line for each
 name. A name is `section/key`: exactly two segments, and each one is a variable name as in
@@ -420,8 +421,9 @@ exists and is unlocked. Then it writes the config section. It creates nothing in
 - **Deadline.** Each daemon call has 120 seconds. SIGINT or SIGTERM during a call exits
   130 and releases the lock; the daemon can still finish that call. So after a 130,
   check the item before you run the command again.
-- `wire` exits 3 on a Secret Service store: sops-nix cannot read it. A program reads the
-  value with `secrit get --stdout NAME`.
+- `wire` refuses sops-nix formats (`nix`, `hm`, `env`, `systemd`) with exit 3 on a Secret
+  Service store; backend-independent formats (`systemd-creds`, `compose`, `k8s`, `dotenv`)
+  work and print commands that read through `secrit get --stdout` or `secrit run`.
 
 ## pass layout store
 
@@ -444,7 +446,9 @@ pinentry = "error"          # or "agent"
 `secrit init --backend pass --pass-dir DIR` checks the directory, the `.gpg-id` and each
 recipient key, then writes the config or, when a config exists, prints the
 `[stores.NAME]` section to add. It never creates the store: `pass init KEY` does that.
-`wire_hint` does not apply to a pass store, and `wire` works with sops stores only.
+`wire_hint` does not apply to a pass store; sops-nix wire formats (`nix`, `hm`, `env`,
+`systemd`) work with sops stores only, while `systemd-creds`, `compose`, `k8s` and
+`dotenv` work on any backend.
 
 - **Recipients.** secrit encrypts to the keys in the nearest `.gpg-id`, from the entry's
   directory up to `dir`. Each line must name exactly one key in the keyring with a usable
@@ -505,9 +509,22 @@ secrit run --pristine --file KEY=db-pass -- server      # only the --file and --
 
 secrit doctor                          # read-only checks; exit 1 when one fails
 secrit doctor --json
-secrit wire github-token               # sops-nix stanza on stdout; git and rebuild steps on stderr
-secrit wire github-token --owner svc --format env   # GITHUB_TOKEN_FILE=/run/secrets/github-token
+secrit wire github-token                               # sops-nix stanza on stdout; git and rebuild steps on stderr
+secrit wire github-token --format hm                   # home-manager sops-nix stanza + After=sops-nix.service hint
+secrit wire github-token --format env                  # GITHUB_TOKEN_FILE=/run/secrets/github-token
+secrit wire github-token --owner svc --format systemd  # sops-nix stanza + LoadCredential=github-token:/run/secrets/github-token
+secrit wire github-token --format systemd-creds [--user]  # systemd-creds encrypt + LoadCredentialEncrypted=
+secrit wire github-token --format compose              # Compose secrets: block + secrit run --env ... -- docker compose up -d
+secrit wire github-token --format k8s                  # secrit run --file ... -- sh -c 'kubectl create secret generic ...'
+secrit wire github-token --format dotenv               # print-only: sops exec-env FILE 'CMD' (dotenv) or secrit run --env
 ```
+
+`wire` prints text only and never runs commands or writes files. Formats that depend on
+sops-nix (`nix`, `hm`, `env`, `systemd`) exit 3 on opaque or whole-file stores and list
+the formats that work (`systemd-creds`, `compose`, `k8s`, `dotenv`). For formats that
+flatten secret names into environment variables (`env`, `compose`, non-dotenv `dotenv`) or
+credential IDs (`systemd`, `systemd-creds`), `wire` checks every name in the store and
+exits 3 if two names collide (for example `a/b` and `a_b`).
 
 `doctor` checks the tools, the age key and its mode, the store file and directory, the
 `.sops.yaml` rule, cleartext entries, leftover temp copies and old backups, the backup

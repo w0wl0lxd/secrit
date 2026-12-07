@@ -1429,7 +1429,8 @@ timeout_secs = 5
                 "sops",
                 "file = \"/s.yaml\"\n",
                 &[
-                    "dir = \"/d\"\n",
+                    "collection = \"login\"\n",
+                    "unlock = \"refuse\"\n",
                     "prefix = \"p\"\n",
                     "gnupg_home = \"/g\"\n",
                     "value = \"whole\"\n",

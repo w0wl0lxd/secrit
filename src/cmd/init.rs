@@ -1433,6 +1433,8 @@ fn new_stores<'a>(
             age_key_file: args.age_key.as_ref().and(sops.age_key_file.as_deref()),
             dir: Some(&sops.file),
             collection: None,
+            service: None,
+            keychain: None,
         },
         BackendConfig::Sops(sops) => NewStore {
             backend: "sops",

@@ -394,7 +394,7 @@ fn gated_store_round_trip_and_touch_counts() {
     #[cfg(target_os = "linux")]
     {
         let out = g.under_tty(
-            "\"$S_BIN\" run --file A=alpha --file B=beta -- /bin/sh -c 'cat \"$A\" && echo && cat \"$B\"'",
+            "\"$S_BIN\" run --file A=alpha --file B=beta -- /bin/sh -c 'IFS= read -r a < \"$A\"; IFS= read -r b < \"$B\"; [ \"$a\" = \"secret-alpha\" ] && [ \"$b\" = \"secret-beta\" ]'",
             &[],
         );
         assert_eq!(code(&out), 0, "run --file: {}", pty_text(&out));

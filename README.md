@@ -490,6 +490,10 @@ secrit store github-token --replace    # overwrite; keeps a ciphertext backup
 secrit store app/db/pass               # a nested key: app -> db -> pass
 secrit --store desk store tok --replace --yes   # no backup on a Secret Service store: --yes confirms
 
+secrit generate db-pass                # 32 alnum chars (~190 bits); never prints the value
+secrit generate api-key --length 40 --charset base64url --strict
+secrit --store blobs generate enc-key --bytes 32  # raw random bytes on a binary store
+
 secrit ls                              # names only; decrypts nothing
 secrit ls --json
 
@@ -599,7 +603,7 @@ with the exit code of CMD once CMD has started.
   session (for example a terminal multiplexer server) makes every shell under it an agent.
   The question and the `doctor` agent row name the pid and the name of that process. Start
   that process again outside the agent session.
-- **The write gate.** Under an agent, `store`, `rm` and `init` ask on the terminal for the
+- **The write gate.** Under an agent, `store`, `generate`, `rm` and `init` ask on the terminal for the
   secret name (the store name for `init`) and go on only when it is typed exactly. A `y`
   does not confirm, and `rm --yes` still asks. secrit discards input that was typed before
   the question. With no terminal they are refused with exit 3: CI or a remote job uses
@@ -646,6 +650,7 @@ not one that lands after it.
 | home-manager module | Works | |
 | pass layout store (`backend = "pass"`) | Not in v0.1 | Works on this branch (v0.2, S11) |
 | `run` (memfd, masking) | Works on Linux (v0.2, S13) | `--file` needs Linux |
+| `generate` (unbiased CSPRNG, charsets, `--bytes`) | Not in v0.1 | Works on this branch (v0.2, S14) |
 | `--clip` (clipboard) | Not in v0.1 | v0.2, optional (Q4) |
 
 ## Develop

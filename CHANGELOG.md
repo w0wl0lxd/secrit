@@ -21,6 +21,16 @@ All notable changes to this project are recorded here. The format follows
   - `dotenv` prints `sops exec-env FILE 'CMD'` on a dotenv store and
     `secrit ... run --env VAR=NAME -- CMD` on any other store, writing no file and
     printing no value.
+- `secrit generate NAME` (v0.2 plan S14, T46): generate random secrets in memory using
+  unbiased rejection sampling from `getrandom::fill` into `Zeroizing` buffers and store
+  them without printing the value.
+  - Supports `--length N` (default 32), `--charset alnum|alnum-symbols|hex|base64url`
+    (default `alnum`), `--strict` (redraws the whole value until every character class
+    appears without positional bias), `--bytes N` (raw random bytes on binary-capable
+    stores, exit 3 on text-only stores), `--replace`, `--yes`, and `--allow-weak`.
+  - Refuses parameters below 128 bits of entropy with exit 3 unless `--allow-weak` is
+    passed. Applies the write gate and the same backend pre-checks and backup rules as
+    `store`, printing only `stored NAME (<N> chars|bytes, ~<B> bits)` to stderr.
 - `secrit store --binary NAME`, binary sops stores (`format = "binary"`), and per-name YAML
   sops stores (`format = "yaml-dir"`) (v0.2 plan S9).
   - `store --binary` reads up to 64 KiB of raw bytes from stdin (pipe or file only;

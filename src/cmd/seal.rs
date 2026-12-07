@@ -139,7 +139,7 @@ struct SealPlan {
     sops: PathBuf,
     plugin_dir: Option<PathBuf>,
     /// Keeps any private single-plugin staging directory alive until sops finishes.
-    _staged_plugin_dir: Option<TempPluginDir>,
+    staged_plugin_dir: Option<TempPluginDir>,
     recipients: Vec<String>,
     /// Label used for error messages and YAML parse diagnostics.
     out_label: PathBuf,
@@ -189,7 +189,7 @@ pub fn run(
         &plan.out_label,
     );
     drop(value);
-    drop(plan._staged_plugin_dir);
+    drop(plan.staged_plugin_dir);
     let ciphertext = ciphertext?;
 
     if let Some(out) = &args.out {
@@ -240,7 +240,7 @@ fn build_plan(
         return Ok(SealPlan {
             sops,
             plugin_dir,
-            _staged_plugin_dir: None,
+            staged_plugin_dir: None,
             recipients,
             out_label,
         });
@@ -274,7 +274,7 @@ fn build_plan(
     Ok(SealPlan {
         sops,
         plugin_dir,
-        _staged_plugin_dir: staged_plugin_dir,
+        staged_plugin_dir: staged_plugin_dir,
         recipients: pin.recipients.clone(),
         out_label,
     })

@@ -284,7 +284,7 @@ impl SopsDirBackend {
             let store = self.file_store(&name)?;
             let snap = store.read_in(dir_fd, false)?;
             let path = self.entry_path(&name);
-            let doc = self.check_yaml_dir_doc(&name, &snap.bytes, &path)?;
+            let doc = Self::check_yaml_dir_doc(&name, &snap.bytes, &path)?;
             self.check_gated_recipients(&doc.meta, pin, &path)?;
             let digest = manifest::sha256_hex(&snap.bytes);
             out.insert(raw, (snap.bytes.len() as u64, digest));
@@ -747,12 +747,7 @@ impl SopsDirBackend {
 
     /// Parse and validate a single `yaml-dir` file against its expected
     /// `name` BEFORE any sops run (T67: name binding).
-    fn check_yaml_dir_doc(
-        &self,
-        name: &Name,
-        bytes: &[u8],
-        path: &Path,
-    ) -> Result<SopsDoc, BackendError> {
+    fn check_yaml_dir_doc(name: &Name, bytes: &[u8], path: &Path) -> Result<SopsDoc, BackendError> {
         validate_yaml_dir_doc(name, bytes, path)
     }
 
@@ -1157,7 +1152,7 @@ impl SopsDirBackend {
         let snap = store.read_in(dir_fd, true)?;
         let old_doc = match self.format {
             SopsFormat::Binary => self.check_binary_doc(&snap.bytes, file)?,
-            SopsFormat::YamlDir => self.check_yaml_dir_doc(name, &snap.bytes, file)?,
+            SopsFormat::YamlDir => Self::check_yaml_dir_doc(name, &snap.bytes, file)?,
             _ => unreachable!(),
         };
         let final_bytes = self.build_entry(name, value, Some(&old_doc.meta), runtime_dir)?;
@@ -1285,7 +1280,7 @@ impl SopsDirBackend {
         })?;
         // T67: verify name binding on yaml-dir before backup/remove.
         if self.format == SopsFormat::YamlDir {
-            self.check_yaml_dir_doc(name, &snap.bytes, file)?;
+            Self::check_yaml_dir_doc(name, &snap.bytes, file)?;
         }
         let current = store.read_in(dir_fd, true).map_err(|e| match e {
             BackendError::NoStoreFile(_) => self.missing_error(name),
@@ -1430,7 +1425,7 @@ impl Backend for SopsDirBackend {
             }
             SopsFormat::YamlDir => {
                 let existing_meta = if let Some(snap) = snap {
-                    let doc = self.check_yaml_dir_doc(name, &snap.bytes, &entry_path)?;
+                    let doc = Self::check_yaml_dir_doc(name, &snap.bytes, &entry_path)?;
                     Some(doc.meta)
                 } else {
                     None
@@ -1472,7 +1467,7 @@ impl Backend for SopsDirBackend {
             })?;
         if self.format == SopsFormat::YamlDir {
             let path = self.entry_path(name);
-            let doc = self.check_yaml_dir_doc(name, &snap.bytes, &path)?;
+            let doc = Self::check_yaml_dir_doc(name, &snap.bytes, &path)?;
             if let Some(pin) = &gated_pin {
                 self.check_gated_recipients(&doc.meta, pin, &path)?;
             }
@@ -1497,7 +1492,7 @@ impl Backend for SopsDirBackend {
             let path = self.entry_path(n);
             let doc = match self.format {
                 SopsFormat::Binary => self.check_binary_doc(&snap.bytes, &path)?,
-                SopsFormat::YamlDir => self.check_yaml_dir_doc(n, &snap.bytes, &path)?,
+                SopsFormat::YamlDir => Self::check_yaml_dir_doc(n, &snap.bytes, &path)?,
                 _ => unreachable!(),
             };
             if let Some((pin, effective, manifest)) = &gated_state {
@@ -2695,6 +2690,10 @@ fn validate_yaml_dir_doc(name: &Name, bytes: &[u8], path: &Path) -> Result<SopsD
     Ok(doc)
 }
 
+/// Pair of zeroized JSON buffers: the full `{"NAME":...}\n` document and the
+/// encoded JSON string value.
+type ZeroizedJsonPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
 /// Build the single-key JSON input `{"NAME":<json_string>}\n` inside a
 /// zeroized buffer so `sops encrypt --input-type json --output-type yaml`
 /// binds the value to `name`.
@@ -2702,7 +2701,7 @@ fn build_yaml_dir_json_doc(
     name: &Name,
     value: &SecretValue,
     target: &Target,
-) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), BackendError> {
+) -> Result<ZeroizedJsonPair, BackendError> {
     let json_val = value
         .to_json_string()
         .map_err(|_| BackendError::Validation {

@@ -526,7 +526,7 @@ pub enum BackendError {
     },
     /// The collection or keychain is locked, and secrit will not open a GUI
     /// unlock prompt (Q30).
-    #[error("{0} is locked; {}", Location::locked_hint(.0))]
+    #[error("{0} is locked; {hint}", hint = Location::locked_hint(.0))]
     Locked(Location),
     /// The session bus address or socket failed the checks of v0.2 plan
     /// 6.3 (T31).

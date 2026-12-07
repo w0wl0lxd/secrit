@@ -637,7 +637,6 @@ fn validate_one_age_recipient(recipient: &str, source: &Path) -> Result<(), Erro
         && plugin
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-        && !payload.is_empty()
     {
         return Ok(());
     }

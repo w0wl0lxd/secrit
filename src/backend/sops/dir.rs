@@ -2785,7 +2785,17 @@ pub fn seal_yaml_entry(
         KeySources::encrypt_only(plugin_dir),
         PathBuf::from("/"),
     );
-    let encrypted = runner.encrypt_yaml_age(recipients, &json_doc, target.clone(), &secrets)?;
+    // Place plugin recipients (`age1<plugin>1...`) before native `age1...`
+    // recipients so `sops decrypt` tries the token stanza first.
+    let mut ordered_recips = recipients.to_vec();
+    ordered_recips.sort_by_key(|r| {
+        let is_plugin = r
+            .strip_prefix("age1")
+            .is_some_and(|rest| rest.contains('1'));
+        (!is_plugin, r.clone())
+    });
+    let encrypted =
+        runner.encrypt_yaml_age(&ordered_recips, &json_doc, target.clone(), &secrets)?;
     drop(json_doc);
     drop(json_val);
 

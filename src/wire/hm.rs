@@ -13,10 +13,7 @@ use super::nix::sops_file_expr;
 #[must_use]
 pub(crate) fn render(name: &Name, at: &Stanza<'_>, flake: Option<&Path>) -> String {
     let source = sops_file_expr(at.file, flake);
-    let key = at
-        .key
-        .map(|k| format!("  key = \"{k}\";\n"))
-        .unwrap_or_default();
+    let key = at.key.map_or_default(|k| format!("  key = \"{k}\";\n"));
     format!(
         "sops.secrets.\"{name}\" = {{\n  sopsFile = {source}\n  format = \"{}\";\n{key}}};\n",
         at.format.sops_nix_format()

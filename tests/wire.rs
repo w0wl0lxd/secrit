@@ -10,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use common::fixture::Fixture;
 use common::fixture_pass::PassFixture;
 use common::{TestEnv, code, run_cmd, stderr};
 
@@ -181,6 +182,19 @@ fn wire_checks_its_input() {
     assert_eq!(stdout(&out), "GH_TOKEN_FILE=/run/secrets/gh.token\n");
     let out = env.run(["wire", "bad//name", "--owner", "a"], None);
     assert_eq!(code(&out), 3);
+    let out = env.run(
+        [
+            "wire", "n", "--owner", "alice", "--format", "systemd", "--user",
+        ],
+        None,
+    );
+    assert_eq!(code(&out), 2, "{}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+    assert!(
+        stderr(&out).contains("--user applies only to --format systemd-creds"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 /// Exact stdout for every wire target (`nix`, `hm`, `env`, `systemd`,
@@ -348,7 +362,7 @@ fn nested_name_mapping_across_formats() {
 }
 
 /// Collision detection (v0.2 plan 5.7): a store containing both `a/b` and
-/// `a_b` exits 3 for `env`, `systemd`, `systemd-creds`, `compose`, and
+/// `a_b` exits 3 for `env`, `systemd`, `systemd-creds`, `compose`, `k8s`, and
 /// `dotenv` (non-dotenv store), naming both colliding secrets — even when
 /// wiring an unrelated third secret.
 #[test]
@@ -374,6 +388,7 @@ fn store_wide_collision_exits_3_and_names_both_secrets() {
             "systemd-creds",
         ),
         (&["wire", "a/b", "--format", "compose"][..], "compose"),
+        (&["wire", "a/b", "--format", "k8s"][..], "k8s"),
         (&["wire", "a/b", "--format", "dotenv"][..], "dotenv"),
     ] {
         let out = env.run(args, None);
@@ -453,11 +468,11 @@ fn dotenv_target_on_dotenv_store_prints_sops_exec_env() {
 #[test]
 fn opaque_pass_backend_refuses_sops_targets_and_allows_generic_targets() {
     let f = PassFixture::new();
-    let out = f.store_value("api/token", b"v\n");
+    let out = f.store_value("api-token", b"v\n");
     assert_eq!(code(&out), 0, "{}", stderr(&out));
 
     for format in ["nix", "hm", "env", "systemd"] {
-        let out = f.run(["wire", "api/token", "--format", format], None);
+        let out = f.run(["wire", "api-token", "--format", format], None);
         let err = stderr(&out);
         assert_eq!(code(&out), 3, "{format}: {err}");
         assert!(out.stdout.is_empty(), "{format} wrote stdout");
@@ -465,32 +480,32 @@ fn opaque_pass_backend_refuses_sops_targets_and_allows_generic_targets() {
         assert!(err.contains("systemd-creds, compose, k8s, dotenv"), "{err}");
     }
 
-    let out = f.run(["wire", "api/token", "--format", "systemd-creds"], None);
+    let out = f.run(["wire", "api-token", "--format", "systemd-creds"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "secrit --store main get --stdout api/token | sudo systemd-creds encrypt --name=api_token - /etc/credstore.encrypted/api_token\n\n[Service]\nLoadCredentialEncrypted=api_token\n"
+        "secrit --store main get --stdout api-token | sudo systemd-creds encrypt --name=api-token - /etc/credstore.encrypted/api-token\n\n[Service]\nLoadCredentialEncrypted=api-token\n"
     );
 
-    let out = f.run(["wire", "api/token", "--format", "compose"], None);
+    let out = f.run(["wire", "api-token", "--format", "compose"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "secrets:\n  api_token:\n    environment: API_TOKEN\n\nsecrit --store main run --env API_TOKEN=api/token -- docker compose up -d\n"
+        "secrets:\n  api-token:\n    environment: API_TOKEN\n\nsecrit --store main run --env API_TOKEN=api-token -- docker compose up -d\n"
     );
 
-    let out = f.run(["wire", "api/token", "--format", "k8s"], None);
+    let out = f.run(["wire", "api-token", "--format", "k8s"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "secrit --store main run --file API_TOKEN=api/token -- sh -c 'kubectl create secret generic SECRET --from-file=api_token=\"$API_TOKEN\"'\n"
+        "secrit --store main run --file API_TOKEN=api-token -- sh -c 'kubectl create secret generic SECRET --from-file=api-token=\"$API_TOKEN\"'\n"
     );
 
-    let out = f.run(["wire", "api/token", "--format", "dotenv"], None);
+    let out = f.run(["wire", "api-token", "--format", "dotenv"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     assert_eq!(
         stdout(&out),
-        "secrit --store main run --env API_TOKEN=api/token -- CMD\n"
+        "secrit --store main run --env API_TOKEN=api-token -- CMD\n"
     );
 }
 

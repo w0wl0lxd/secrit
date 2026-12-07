@@ -15,8 +15,7 @@ use super::{Stanza, cred_id, nix, secrit_invocation};
 pub(crate) fn render(name: &Name, at: &Stanza<'_>, flake: Option<&Path>, owner: &str) -> String {
     let stanza = nix::render(name, at, flake, owner);
     let id = cred_id(name.as_str());
-    let path = shell_path(&Path::new("/run/secrets").join(name.as_str()));
-    format!("{stanza}\n[Service]\nLoadCredential={id}:{path}\n")
+    format!("{stanza}\n[Service]\nLoadCredential={id}:/run/secrets/{name}\n")
 }
 
 /// `systemd-creds` format: the `secrit get --stdout ... | systemd-creds encrypt`

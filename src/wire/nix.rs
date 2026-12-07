@@ -74,10 +74,7 @@ pub(crate) fn sops_file_expr(file: &Path, flake: Option<&Path>) -> String {
 pub(crate) fn render(name: &Name, at: &Stanza<'_>, flake: Option<&Path>, owner: &str) -> String {
     let source = sops_file_expr(at.file, flake);
     // A name holds no character that a Nix string must escape.
-    let key = at
-        .key
-        .map(|k| format!("  key = \"{k}\";\n"))
-        .unwrap_or_default();
+    let key = at.key.map_or_default(|k| format!("  key = \"{k}\";\n"));
     format!(
         "sops.secrets.\"{name}\" = {{\n  sopsFile = {source}\n  format = \"{}\";\n{key}  owner = \"{owner}\";\n}};\n",
         at.format.sops_nix_format()

@@ -100,6 +100,11 @@ fn render(
     args: WireArgs<'_>,
     lookup: &dyn Fn(&str) -> Option<OsString>,
 ) -> Result<Rendered, Error> {
+    if args.user && args.format != WireFormat::SystemdCreds {
+        return Err(Error::Usage(
+            "--user applies only to --format systemd-creds".into(),
+        ));
+    }
     match args.format {
         WireFormat::Nix | WireFormat::Hm | WireFormat::Systemd => {
             render_sops_stanza(ctx, name, args, lookup)
@@ -117,7 +122,10 @@ fn render(
             check_var_collisions(ctx, name)?;
             Ok(Rendered::plain(compose::render(ctx, name)))
         }
-        WireFormat::K8s => Ok(Rendered::plain(k8s::render(ctx, name))),
+        WireFormat::K8s => {
+            check_var_collisions(ctx, name)?;
+            Ok(Rendered::plain(k8s::render(ctx, name)))
+        }
         WireFormat::Dotenv => {
             if is_dotenv_source(ctx, name) {
                 Ok(Rendered::plain(dotenv::render(ctx, name)))

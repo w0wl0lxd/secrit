@@ -243,46 +243,7 @@ fn dispatch_simple(
         }
         Command::Ls { json } => cmd::ls::run(&ctx()?, json),
         Command::Rm { name, yes } => run_named(&name, ctx_for, |c, n| cmd::rm::run(c, n, yes)),
-        Command::Init {
-            backend,
-            pass_dir,
-            sops_file,
-            sops_dir,
-            format,
-            sops_config,
-            age_key,
-            write_sops_config,
-            gated,
-            identity_file,
-            plugin_dir,
-            host_recipient,
-            backup_recipient,
-            manifest_sign_key,
-            manifest_verify_key,
-            dry_run,
-        } => cmd::init::run(
-            config,
-            store,
-            quiet,
-            &cmd::init::InitArgs {
-                backend: backend.map(backend_kind),
-                pass_dir,
-                sops_file,
-                sops_dir,
-                format,
-                sops_config,
-                age_key,
-                write_sops_config,
-                gated,
-                identity_file,
-                plugin_dir,
-                host_recipient,
-                backup_recipient,
-                manifest_sign_key,
-                manifest_verify_key,
-                dry_run,
-            },
-        ),
+        cmd @ Command::Init { .. } => dispatch_init(cmd, config, store, quiet),
         Command::Sign => cmd::sign::run(config, store, quiet),
         Command::Doctor { json } => cmd::doctor::run(config, store, json, quiet, hardened),
         Command::Wire {
@@ -307,4 +268,56 @@ fn dispatch_simple(
         }
         Command::Run { .. } => unreachable!("handled in dispatch"),
     }
+}
+
+fn dispatch_init(
+    command: Command,
+    config: Option<&std::path::Path>,
+    store: Option<&str>,
+    quiet: bool,
+) -> Result<(), Error> {
+    let Command::Init {
+        backend,
+        pass_dir,
+        sops_file,
+        sops_dir,
+        format,
+        sops_config,
+        age_key,
+        write_sops_config,
+        gated,
+        identity_file,
+        plugin_dir,
+        host_recipient,
+        backup_recipient,
+        manifest_sign_key,
+        manifest_verify_key,
+        dry_run,
+    } = command
+    else {
+        unreachable!("only called for Command::Init");
+    };
+    cmd::init::run(
+        config,
+        store,
+        quiet,
+        &cmd::init::InitArgs {
+            backend: backend.map(backend_kind),
+            pass_dir,
+            sops_file,
+            sops_dir,
+            format,
+            sops_config,
+            age_key,
+            write_sops_config,
+            gated,
+            identity_file,
+            plugin_dir,
+            host_recipient,
+            backup_recipient,
+            manifest_sign_key,
+            manifest_verify_key,
+            dry_run,
+        },
+    )
 }

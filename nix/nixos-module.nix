@@ -111,6 +111,23 @@ in
   };
 
   config = lib.mkIf (cfg.pins != { }) {
+    assertions = lib.concatLists (
+      lib.mapAttrsToList (name: pin: [
+        {
+          assertion = builtins.match "^[A-Za-z0-9._-]+$" name != null && name != "." && name != "..";
+          message = "programs.secrit.pins.${name}: store name must match ^[A-Za-z0-9._-]+$ (no '/' or '..').";
+        }
+        {
+          assertion = lib.hasPrefix "/" pin.dir;
+          message = "programs.secrit.pins.${name}.dir must be an absolute path starting with '/'.";
+        }
+        {
+          assertion = lib.hasPrefix "/" pin.plugin;
+          message = "programs.secrit.pins.${name}.plugin must be an absolute path starting with '/'.";
+        }
+      ]) cfg.pins
+    );
+
     environment.etc = lib.mapAttrs' renderPin cfg.pins;
   };
 }

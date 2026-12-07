@@ -202,7 +202,7 @@ fn is_ssh_key_type(tok: &str) -> bool {
 }
 
 /// Read a bounded regular non-symlink file inside `dir` (no `O_FOLLOW`).
-fn read_dir_file_bounded(
+pub(crate) fn read_dir_file_bounded(
     dir_fd: &OwnedFd,
     dir_path: &Path,
     name: &str,
@@ -307,6 +307,20 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Read `<dir>/MANIFEST` via `O_NOFOLLOW` on `dir_fd` (bounded) and parse it
+/// without signature verification. Used ONLY by `secrit sign` recovery to
+/// compute the monotonic next counter when an existing `MANIFEST` is broken or
+/// its signature is missing/invalid.
+pub fn read_unverified_manifest(
+    dir_fd: &OwnedFd,
+    dir_path: &Path,
+    store: &str,
+) -> Option<Manifest> {
+    let bytes =
+        read_dir_file_bounded(dir_fd, dir_path, MANIFEST_FILE, store, MAX_MANIFEST_BYTES).ok()?;
+    parse(&bytes, store, &dir_path.join(MANIFEST_FILE)).ok()
 }
 
 /// Read and verify `<dir>/MANIFEST` against `<dir>/MANIFEST.sig` using
@@ -585,9 +599,29 @@ pub fn diff_entries(
     }
 }
 
+/// Check that every on-disk `<NAME>.yaml` in `disk_names` is present in
+/// `manifest.entries`, refusing any uncovered file before a gated read
+/// touches the security key.
+pub fn check_all_covered(
+    manifest: &Manifest,
+    disk_names: &[String],
+    store: &str,
+) -> Result<(), BackendError> {
+    for disk_name in disk_names {
+        if !manifest.entries.contains_key(disk_name) {
+            return Err(BackendError::PinMismatch {
+                store: store.to_owned(),
+                reason: format!(
+                    "'{disk_name}' is on disk but not covered by the signed manifest; run 'secrit sign --store {store}'"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Check that `name` with `bytes` is covered by `manifest` and that its
-/// SHA-256 matches. Also refuses if `disk_names` contains any uncovered
-/// `<NAME>.yaml` file (or stray files if provided).
+/// SHA-256 matches.
 pub fn check_covered(
     manifest: &Manifest,
     name: &Name,

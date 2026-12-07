@@ -459,6 +459,52 @@ fn refuse_if_no_tty_gate() -> Result<(), Error> {
     Ok(())
 }
 
+fn resolve_pass_store(
+    existing: Option<&Config>,
+    name: &str,
+    args: &InitArgs,
+) -> Result<PassStore, Error> {
+    let configured_pass = match existing
+        .and_then(|c| c.stores.get(name))
+        .map(|s| &s.backend)
+    {
+        Some(BackendConfig::Pass(p)) => Some(p),
+        Some(other) => {
+            return Err(Error::Usage(format!(
+                "the config names store '{name}' with the {} backend; pass --store with a new name",
+                other.kind().name()
+            )));
+        }
+        None => None,
+    };
+    let absolute = |p: &Path| {
+        std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
+    };
+    match (&args.pass_dir, configured_pass) {
+        (Some(d), Some(have)) => {
+            let dir = absolute(d)?;
+            if dir != have.dir {
+                return Err(Error::Usage(format!(
+                    "the config already names store '{name}', and --pass-dir differs (the config has dir = {}); init never edits the config. Drop the flag, pass --store with a new name, or edit the config first",
+                    escape(&have.dir.to_string_lossy())
+                )));
+            }
+            Ok(have.clone())
+        }
+        (None, Some(have)) => Ok(have.clone()),
+        (Some(d), None) => Ok(PassStore {
+            dir: absolute(d)?,
+            prefix: None,
+            gnupg_home: None,
+            value: PassValue::default(),
+            pinentry: Pinentry::default(),
+        }),
+        (None, None) => Err(Error::Usage(format!(
+            "no config names store '{name}'; pass --pass-dir PATH"
+        ))),
+    }
+}
+
 /// `init` for a pass store (v0.2 plan 6.4). secrit does not create a
 /// password store: `pass init` or `gopass init` does, with its git setup.
 /// init checks the directory, the `.gpg-id` and that each recipient key is
@@ -482,45 +528,7 @@ fn pass_steps(
         ));
     }
     let env = |k: &str| std::env::var_os(k);
-    let configured = existing.and_then(|c| c.stores.get(&name));
-    let configured_pass = match configured.map(|s| &s.backend) {
-        Some(BackendConfig::Pass(p)) => Some(p),
-        Some(other) => {
-            return Err(Error::Usage(format!(
-                "the config names store '{name}' with the {} backend; pass --store with a new name",
-                other.kind().name()
-            )));
-        }
-        None => None,
-    };
-    let absolute = |p: &Path| {
-        std::path::absolute(p).map_err(|e| Error::Usage(format!("{}: {e}", p.display())))
-    };
-    let store = match (&args.pass_dir, configured_pass) {
-        (Some(d), Some(have)) => {
-            let dir = absolute(d)?;
-            if dir != have.dir {
-                return Err(Error::Usage(format!(
-                    "the config already names store '{name}', and --pass-dir differs (the config has dir = {}); init never edits the config. Drop the flag, pass --store with a new name, or edit the config first",
-                    escape(&have.dir.to_string_lossy())
-                )));
-            }
-            have.clone()
-        }
-        (None, Some(have)) => have.clone(),
-        (Some(d), None) => PassStore {
-            dir: absolute(d)?,
-            prefix: None,
-            gnupg_home: None,
-            value: PassValue::default(),
-            pinentry: Pinentry::default(),
-        },
-        (None, None) => {
-            return Err(Error::Usage(format!(
-                "no config names store '{name}'; pass --pass-dir PATH"
-            )));
-        }
-    };
+    let store = resolve_pass_store(existing, &name, args)?;
     let tools_config = existing.map_or_else(ToolsConfig::default, |c| c.tools.clone());
     let lock_timeout = existing.map_or(Duration::from_secs(30), |c| c.lock_timeout);
     // When creating a new config, refuse an ungated agent with no terminal

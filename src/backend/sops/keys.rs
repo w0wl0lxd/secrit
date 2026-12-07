@@ -987,14 +987,6 @@ impl Plugin {
         Ok(())
     }
 
-    /// Whether `recipient` matches any plain identity readable by the current
-    /// user (6.7.2 rule 4).
-    #[must_use]
-    pub fn is_plain_recipient(&self, recipient: &str) -> bool {
-        let key = first_two_fields(recipient);
-        self.plain_recipients().contains(&key)
-    }
-
     fn no_terminal(&self) -> BackendError {
         unsafe_(
             &self.stub,
@@ -1075,14 +1067,6 @@ impl Plugin {
             }
         }
         Ok(())
-    }
-
-    /// The recipient string from the plugin stub (`# Recipient:` comment),
-    /// if present. Used by `yaml-dir` stores with a plugin identity to
-    /// encrypt without reading `.sops.yaml` (v0.2 plan 6.1.6).
-    pub fn stub_recipient(&self) -> Result<Option<String>, BackendError> {
-        let stub = self.read_stub()?;
-        Ok(stub.recipient)
     }
 
     /// The public keys of the plain identities in [`Plugin::plain_sources`].
@@ -1428,6 +1412,7 @@ mod tests {
                 dir: "/k/plugins".into(),
                 level: None,
                 touch_timeout_secs: 7,
+                manifest_sign_key: None,
             }),
             ..SopsKeys::default()
         };
@@ -1706,6 +1691,7 @@ mod tests {
             stub: "/k/stub".into(),
             dir: "/k/plugins".into(),
             configured: None,
+            manifest_sign_key: None,
             label: "vault".into(),
             planned: AtomicUsize::new(0),
             done: AtomicUsize::new(0),

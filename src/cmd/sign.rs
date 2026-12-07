@@ -48,9 +48,9 @@ pub fn run(config_flag: Option<&Path>, store_flag: Option<&str>, quiet: bool) ->
         .with_store_name(&store.name)
         .with_ssh_keygen(Some(ssh_keygen.path));
 
-    // Check root pin and compute current hashes + diff before prompting.
-    let (pin, _) = backend.load_gated_pin()?;
+    // Check root pin against the opened dir_fd and compute current hashes + diff before prompting.
     let dir_fd = open_store_dir(&backend)?;
+    let (pin, _) = backend.load_gated_pin_for(&dir_fd)?;
     let old_manifest = backend.verify_gated_manifest(&dir_fd, &pin).ok();
     let (initial_hashes, stray) = backend.hash_all_yaml_entries(&dir_fd, &pin)?;
     if !stray.is_empty() {
@@ -97,7 +97,7 @@ pub fn run(config_flag: Option<&Path>, store_flag: Option<&str>, quiet: bool) ->
     let _lock = lock::acquire_in(&runtime_dir, &lock_path, config.lock_timeout)
         .map_err(crate::backend::BackendError::from)?;
 
-    let signed = backend.sign_current_manifest(&dir_fd, &pin, Some(&initial_hashes))?;
+    let signed = backend.sign_current_manifest(&dir_fd, &pin, Some(&initial_hashes), None)?;
     if !quiet {
         eprintln!(
             "signed manifest for {} (counter {}, {} entries)",

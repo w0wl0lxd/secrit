@@ -216,7 +216,7 @@ impl GatedEnv {
     }
 
     fn sign_initial_manifest(&self) {
-        let out = self.run_cmd_env(self.cmd_with_pin(), ["sign"], None);
+        let out = run_cmd(self.cmd_with_pin(), ["sign"], None);
         assert_eq!(code(&out), 0, "initial sign failed: {}", stderr(&out));
     }
 
@@ -225,14 +225,6 @@ impl GatedEnv {
         c.env("SECRIT_TEST_PIN_DIR", &self.pin_dir)
             .env("SECRIT_TEST_ALLOW_USER_PIN", "1");
         c
-    }
-
-    fn run_cmd_env<I, S>(&self, cmd: Command, args: I, stdin: Option<&[u8]>) -> Output
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        run_cmd(cmd, args, stdin)
     }
 
     fn under_tty(&self, inner: &str, vars: &[(&str, &OsStr)]) -> Output {
@@ -339,7 +331,7 @@ fn gated_store_round_trip_and_touch_counts() {
     let g = GatedEnv::new();
 
     // 1. store a: 0 unwraps, 1 manifest sign.
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["store", "alpha"], Some(b"secret-alpha"));
+    let out = run_cmd(g.cmd_with_pin(), ["store", "alpha"], Some(b"secret-alpha"));
     assert_eq!(code(&out), 0, "store alpha: {}", stderr(&out));
     assert_eq!(g.unwraps(), 0, "store must not unwrap");
     assert_eq!(g.signs(), 1, "store signs manifest once");
@@ -358,7 +350,7 @@ fn gated_store_round_trip_and_touch_counts() {
     )
     .unwrap();
     chmod(&alias_cfg, 0o600);
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         ["--config", alias_cfg.to_str().unwrap(), "ls"],
         None,
@@ -373,20 +365,20 @@ fn gated_store_round_trip_and_touch_counts() {
     assert_eq!(g.unwraps(), 0);
 
     // 2. store b: 0 unwraps, 1 manifest sign.
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["store", "beta"], Some(b"secret-beta"));
+    let out = run_cmd(g.cmd_with_pin(), ["store", "beta"], Some(b"secret-beta"));
     assert_eq!(code(&out), 0, "store beta: {}", stderr(&out));
     assert_eq!(g.unwraps(), 0, "second store must not unwrap");
     assert_eq!(g.signs(), 2, "second store signs manifest once");
 
     // 2b. generate gamma: 0 unwraps, 1 manifest sign (S14 + S8b).
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["generate", "gamma"], None);
+    let out = run_cmd(g.cmd_with_pin(), ["generate", "gamma"], None);
     assert_eq!(code(&out), 0, "generate gamma: {}", stderr(&out));
     assert!(stderr(&out).contains("stored gamma"), "{}", stderr(&out));
     assert_eq!(g.unwraps(), 0, "generate must not unwrap");
     assert_eq!(g.signs(), 3, "generate signs manifest once");
 
     // 3. ls: 0 unwraps, 0 signs.
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["ls"], None);
+    let out = run_cmd(g.cmd_with_pin(), ["ls"], None);
     assert_eq!(code(&out), 0, "ls: {}", stderr(&out));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "alpha\nbeta\ngamma\n");
     assert_eq!(g.unwraps(), 0, "ls must not unwrap");
@@ -395,7 +387,7 @@ fn gated_store_round_trip_and_touch_counts() {
     // 4. get alpha: 1 unwrap.
     let (out, got) = g.get_under_tty("alpha");
     assert_eq!(code(&out), 0, "get alpha: {}", pty_text(&out));
-    assert!(got == b"secret-alpha", "alpha value mismatch");
+    assert_eq!(got, b"secret-alpha", "alpha value mismatch");
     assert_eq!(g.unwraps(), 1, "get of 1 name = 1 unwrap");
 
     // 5. run --file with 2 names (Linux): 2 unwraps + touch count printed first.
@@ -414,7 +406,7 @@ fn gated_store_round_trip_and_touch_counts() {
     // 6. store --replace alpha: 0 unwraps, 1 sign, backup outside vault_dir.
     let unwraps_before = g.unwraps();
     let signs_before = g.signs();
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         ["store", "alpha", "--replace"],
         Some(b"secret-alpha-v2"),
@@ -434,13 +426,13 @@ fn gated_store_round_trip_and_touch_counts() {
     }
 
     // 7. rm beta: 0 unwraps, 1 sign, backup outside vault_dir.
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["rm", "beta", "--yes"], None);
+    let out = run_cmd(g.cmd_with_pin(), ["rm", "beta", "--yes"], None);
     assert_eq!(code(&out), 0, "rm beta: {}", stderr(&out));
     assert_eq!(g.unwraps(), unwraps_before, "rm must not unwrap");
     assert_eq!(g.signs(), signs_before + 2, "rm signs manifest once");
 
     // 8. doctor: passes with gated rows and 0 unwraps.
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["doctor"], None);
+    let out = run_cmd(g.cmd_with_pin(), ["doctor"], None);
     let doc = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(code(&out), 0, "doctor failed:\n{doc}\n{}", stderr(&out));
     assert_eq!(g.unwraps(), unwraps_before, "doctor must not unwrap");
@@ -462,7 +454,7 @@ fn gated_store_round_trip_and_touch_counts() {
 #[test]
 fn pre_touch_refusals_exit_3_with_zero_unwraps() {
     let g = GatedEnv::new();
-    let out = g.run_cmd_env(g.cmd_with_pin(), ["store", "tok"], Some(b"v1"));
+    let out = run_cmd(g.cmd_with_pin(), ["store", "tok"], Some(b"v1"));
     assert_eq!(code(&out), 0, "{}", stderr(&out));
     g.reset_logs();
 
@@ -546,20 +538,30 @@ fn pre_touch_refusals_exit_3_with_zero_unwraps() {
     assert_eq!(g.unwraps(), 0);
     restore();
 
-    // Case 8: uncovered `<NAME>.yaml` file dropped into the directory.
+    // Case 8: uncovered `<NAME>.yaml` file dropped into the directory
+    // refuses BOTH reading the uncovered file AND reading an already-signed
+    // entry (`tok`), with exit 3 and 0 unwraps before touching the card!
     let uncovered = g.raw_encrypt_yaml(&r_refs, b"{\"uncovered\":\"x\"}\n");
     std::fs::write(g.vault_dir.join("uncovered.yaml"), &uncovered).unwrap();
     chmod(&g.vault_dir.join("uncovered.yaml"), 0o600);
+    let (out, _) = g.get_under_tty("tok");
+    assert_eq!(
+        code(&out),
+        3,
+        "uncovered extra file must refuse get tok: {}",
+        pty_text(&out)
+    );
+    assert_eq!(g.unwraps(), 0);
     let (out, _) = g.get_under_tty("uncovered");
     assert_eq!(code(&out), 3, "uncovered file: {}", pty_text(&out));
     assert_eq!(g.unwraps(), 0);
     // `secrit sign` covers it and makes it readable!
-    let sign_out = g.run_cmd_env(g.cmd_with_pin(), ["sign"], None);
+    let sign_out = run_cmd(g.cmd_with_pin(), ["sign"], None);
     assert_eq!(code(&sign_out), 0, "sign uncovered: {}", stderr(&sign_out));
     assert_eq!(g.unwraps(), 0, "sign does not unwrap");
     let (out, got) = g.get_under_tty("uncovered");
     assert_eq!(code(&out), 0, "get after sign: {}", pty_text(&out));
-    assert!(got == b"x");
+    assert_eq!(got, b"x");
     assert_eq!(g.unwraps(), 1);
     g.reset_logs();
     restore();
@@ -616,7 +618,7 @@ fn init_gated_checks_and_outputs_pin_snippet() {
     let new_cfg = g.env.root.path().join("new-config.toml");
 
     // 1. Missing --identity-file prints generation command and exits 1.
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         [
             "--config",
@@ -644,7 +646,7 @@ fn init_gated_checks_and_outputs_pin_snippet() {
     );
 
     // 2. Missing --backup-recipient fails with usage error (exit 2).
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         [
             "--config",
@@ -676,7 +678,7 @@ fn init_gated_checks_and_outputs_pin_snippet() {
     std::fs::create_dir_all(default_key.parent().unwrap()).unwrap();
     std::fs::copy(&g.env.key_file, &default_key).unwrap();
     chmod(&default_key, 0o600);
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         [
             "--config",
@@ -703,7 +705,7 @@ fn init_gated_checks_and_outputs_pin_snippet() {
     let _ = std::fs::remove_file(&default_key);
 
     // 4. Happy path: creates dir, signs empty manifest, writes config, prints pin snippet.
-    let out = g.run_cmd_env(
+    let out = run_cmd(
         g.cmd_with_pin(),
         [
             "--config",

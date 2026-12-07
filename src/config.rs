@@ -1465,6 +1465,7 @@ timeout_secs = 5
                 dir: "/p".into(),
                 level: None,
                 touch_timeout_secs: DEFAULT_TOUCH_TIMEOUT_SECS,
+                manifest_sign_key: None,
             })
         );
         assert_eq!(
@@ -1475,6 +1476,7 @@ timeout_secs = 5
                 dir: "/p".into(),
                 level: Some(Level::Touch),
                 touch_timeout_secs: 9,
+                manifest_sign_key: None,
             })
         );
         // Each kind refuses the keys of the others, and an unknown key.

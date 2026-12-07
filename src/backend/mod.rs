@@ -210,12 +210,19 @@ pub fn open_with(
     env: &Env,
     tool: &dyn Fn(Program, &ToolSetting) -> Result<PathBuf, Error>,
 ) -> Result<Box<dyn Backend>, Error> {
+    if !matches!(&store.backend, BackendConfig::Sops(s) if s.is_gated()) {
+        let pin_set = crate::pin::load_all(&store.name)?;
+        let store_dir = match &store.backend {
+            BackendConfig::Sops(s) => Some(s.store_dir()),
+            BackendConfig::Pass(p) => Some(p.dir.as_path()),
+            BackendConfig::SecretService(_) => None,
+            #[cfg(target_os = "macos")]
+            BackendConfig::Keychain(_) => None,
+        };
+        pin_set.check_unpinned_store(&store.name, store_dir)?;
+    }
     match &store.backend {
         BackendConfig::Sops(sops) => {
-            if !sops.is_gated() {
-                let pin_set = crate::pin::load_all(&store.name)?;
-                pin_set.check_unpinned_store(&store.name, sops.store_dir())?;
-            }
             let path = tool(tools::SOPS, &config.tools.sops)?;
             if sops.is_dir() {
                 let ssh_keygen = if sops.is_gated() {

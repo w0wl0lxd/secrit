@@ -174,17 +174,25 @@ fn load_pin_dir(
             ),
         )
     })?;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        pin_err(
+            store_for_error,
+            format!("cannot read pin directory {}: {e}", escape_path(dir)),
+        )
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
             pin_err(
                 store_for_error,
                 format!("cannot read pin directory {}: {e}", escape_path(dir)),
             )
-        })?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
-        .collect();
+        })?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "toml") {
+            files.push(path);
+        }
+    }
     files.sort();
     for file in files {
         let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
@@ -272,8 +280,29 @@ fn read_root_pin_file(path: &Path, store_for_error: &str) -> Result<String, Back
     Ok(text)
 }
 
+fn validate_store_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("store name must be non-empty and not '.' or '..'");
+    }
+    if name.chars().any(|c| {
+        c == '/'
+            || c == '\0'
+            || c == '='
+            || c == '\n'
+            || c == '\r'
+            || c.is_control()
+            || c.is_whitespace()
+    }) {
+        return Err("store name must not contain '/', '=', NUL, whitespace, or control characters");
+    }
+    Ok(())
+}
+
 fn validate_raw_pin(name: &str, raw: RawStorePin, source: &Path) -> Result<StorePin, BackendError> {
     let bad = |msg: &str| pin_err(name, format!("pin file {}: {msg}", escape_path(source)));
+    if let Err(msg) = validate_store_name(name) {
+        return Err(bad(msg));
+    }
     let dir = PathBuf::from(&raw.dir);
     if !dir.is_absolute() {
         return Err(bad("dir must be an absolute path"));
@@ -327,22 +356,102 @@ fn dev_ino(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+fn check_pinned_plugin_exec(
+    store_name: &str,
+    pin_plugin: &Path,
+    plugin_dir: &Path,
+    stub_plugin: &str,
+) -> Result<(), BackendError> {
+    let canon_pin_plugin = trust::check_root_file(pin_plugin).map_err(|e| {
+        pin_err(
+            store_name,
+            format!(
+                "pinned plugin {} failed root trust check: {}",
+                escape_path(pin_plugin),
+                trust_reason(&e)
+            ),
+        )
+    })?;
+    let pin_meta = std::fs::metadata(&canon_pin_plugin).map_err(|e| {
+        pin_err(
+            store_name,
+            format!(
+                "cannot stat pinned plugin {}: {e}",
+                escape_path(&canon_pin_plugin)
+            ),
+        )
+    })?;
+    if pin_meta.mode() & 0o100 == 0 {
+        return Err(pin_err(
+            store_name,
+            format!(
+                "pinned plugin {} is not executable by its owner",
+                escape_path(pin_plugin)
+            ),
+        ));
+    }
+    let invoked = plugin_dir.join(format!("age-plugin-{stub_plugin}"));
+    let canon_invoked = trust::check_executable(&invoked).map_err(|e| {
+        pin_err(
+            store_name,
+            format!(
+                "plugin binary {} failed trust check: {}",
+                escape_path(&invoked),
+                trust_reason(&e)
+            ),
+        )
+    })?;
+    let invoked_meta = std::fs::metadata(&canon_invoked).map_err(|e| {
+        pin_err(
+            store_name,
+            format!(
+                "cannot stat plugin binary {}: {e}",
+                escape_path(&canon_invoked)
+            ),
+        )
+    })?;
+    if (invoked_meta.dev(), invoked_meta.ino()) != (pin_meta.dev(), pin_meta.ino()) {
+        return Err(pin_err(
+            store_name,
+            format!(
+                "plugin binary {} resolves to {} which does not match pinned plugin {}",
+                escape_path(&invoked),
+                escape_path(&canon_invoked),
+                escape_path(&canon_pin_plugin)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn effective_level(configured: Option<Level>, min_level: Level) -> Level {
+    match configured {
+        Some(c) if c > min_level => c,
+        _ => min_level,
+    }
+}
+
 impl PinSet {
     /// Enforce the store-selection pin rules of v0.2 plan 6.7.8 for a gated
-    /// store (`store_name`, `store_dir`, `plugin_dir`, `configured_level`):
+    /// store (`store_name`, `store_dir`, `actual_id`, `plugin_dir`,
+    /// `stub_plugin`, `configured_level`):
     ///
     /// 1. The store name must have a root-owned pin.
-    /// 2. The configured directory's `(st_dev, st_ino)` must match the
-    ///    pinned directory's `(st_dev, st_ino)`.
-    /// 3. The pinned `plugin` binary must sit inside `plugin_dir` (canonical
-    ///    parent match) and pass [`trust::check_executable`].
+    /// 2. The opened directory fd's `(st_dev, st_ino)` (`actual_id`) must
+    ///    match the pinned directory's `(st_dev, st_ino)`.
+    /// 3. The pinned `plugin` binary must pass [`trust::check_root_file`]
+    ///    and be owner-executable, and `<plugin_dir>/age-plugin-<stub_plugin>`
+    ///    must pass [`trust::check_executable`] and resolve to the exact
+    ///    same `(st_dev, st_ino)` as the pinned plugin.
     /// 4. Returns the effective level `max(configured_level, pin.min_level)`
     ///    together with the matched [`StorePin`].
     pub fn check_gated_store(
         &self,
         store_name: &str,
         store_dir: &Path,
+        actual_id: (u64, u64),
         plugin_dir: &Path,
+        stub_plugin: &str,
         configured_level: Option<Level>,
     ) -> Result<(&StorePin, Level), BackendError> {
         let Some(pin) = self.pins.get(store_name) else {
@@ -353,12 +462,6 @@ impl PinSet {
                 ),
             ));
         };
-        let actual_id = dev_ino(store_dir).ok_or_else(|| {
-            pin_err(
-                store_name,
-                format!("cannot stat store directory {}", escape_path(store_dir)),
-            )
-        })?;
         let pinned_id = dev_ino(&pin.dir).ok_or_else(|| {
             pin_err(
                 store_name,
@@ -375,54 +478,18 @@ impl PinSet {
                 ),
             ));
         }
-        let canon_plugin = trust::check_executable(&pin.plugin).map_err(|e| {
-            pin_err(
-                store_name,
-                format!(
-                    "pinned plugin {} failed trust check: {}",
-                    escape_path(&pin.plugin),
-                    trust_reason(&e)
-                ),
-            )
-        })?;
-        let canon_plugin_dir = std::fs::canonicalize(plugin_dir).map_err(|e| {
-            pin_err(
-                store_name,
-                format!(
-                    "cannot canonicalize plugin_dir {}: {e}",
-                    escape_path(plugin_dir)
-                ),
-            )
-        })?;
-        let plugin_in_dir = pin
-            .plugin
-            .parent()
-            .is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|cp| cp == canon_plugin_dir))
-            || canon_plugin.parent() == Some(canon_plugin_dir.as_path());
-        if !plugin_in_dir {
-            return Err(pin_err(
-                store_name,
-                format!(
-                    "pinned plugin {} is not inside configured identity.plugin_dir {}",
-                    escape_path(&pin.plugin),
-                    escape_path(plugin_dir)
-                ),
-            ));
-        }
-        let effective = match configured_level {
-            Some(c) if c > pin.min_level => c,
-            _ => pin.min_level,
-        };
-        Ok((pin, effective))
+        check_pinned_plugin_exec(store_name, &pin.plugin, plugin_dir, stub_plugin)?;
+        Ok((pin, effective_level(configured_level, pin.min_level)))
     }
 
-    /// Enforce that a non-gated (or differently named) store does not point
-    /// at a directory that is pinned under another store name, and does not
-    /// reuse a pinned store name without being gated (v0.2 plan 6.7.8).
+    /// Enforce that a non-gated (or differently named) store does not reuse
+    /// a pinned store name, and (when `store_dir` is `Some`) does not point
+    /// at a directory that is pinned under another store name (v0.2 plan
+    /// 6.7.8).
     pub fn check_unpinned_store(
         &self,
         store_name: &str,
-        store_dir: &Path,
+        store_dir: Option<&Path>,
     ) -> Result<(), BackendError> {
         if self.pins.contains_key(store_name) {
             return Err(pin_err(
@@ -432,7 +499,10 @@ impl PinSet {
                 ),
             ));
         }
-        let Some(actual_id) = dev_ino(store_dir) else {
+        let Some(dir) = store_dir else {
+            return Ok(());
+        };
+        let Some(actual_id) = dev_ino(dir) else {
             return Ok(());
         };
         for (pinned_name, pin) in &self.pins {
@@ -441,13 +511,28 @@ impl PinSet {
                     store_name,
                     format!(
                         "directory {} is pinned as gated store '{pinned_name}'; cannot open it under unpinned store name '{store_name}'",
-                        escape_path(store_dir)
+                        escape_path(dir)
                     ),
                 ));
             }
         }
         Ok(())
     }
+}
+
+/// Escape a string for a double-quoted Nix string literal (`\`, `"`, `${`).
+fn escape_nix_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Format a `NixOS` `programs.secrit.pins.<store>` snippet for
@@ -464,24 +549,26 @@ pub fn nix_pin_snippet(
 ) -> String {
     use std::fmt::Write as _;
     let mut out = format!(
-        "programs.secrit.pins.\"{store}\" = {{\n  dir = \"{}\";\n  recipients = [\n",
-        dir.display()
+        "programs.secrit.pins.\"{}\" = {{\n  dir = \"{}\";\n  recipients = [\n",
+        escape_nix_string(store),
+        escape_nix_string(&dir.to_string_lossy()),
     );
     for r in recipients {
-        let _ = writeln!(out, "    \"{r}\"");
+        let _ = writeln!(out, "    \"{}\"", escape_nix_string(r));
     }
     let _ = writeln!(
         out,
         "  ];\n  plugin = \"{}\";\n  min_level = \"{}\";",
-        plugin.display(),
+        escape_nix_string(&plugin.to_string_lossy()),
         min_level.as_str()
     );
     if let Some(d) = attestation_digest {
-        let _ = writeln!(out, "  attestation_digest = \"{d}\";");
+        let _ = writeln!(out, "  attestation_digest = \"{}\";", escape_nix_string(d));
     }
     let _ = writeln!(
         out,
-        "  manifest_verify_key = \"{manifest_verify_key}\";\n}};"
+        "  manifest_verify_key = \"{}\";\n}};",
+        escape_nix_string(manifest_verify_key)
     );
     out
 }
@@ -522,45 +609,58 @@ mod tests {
         let mut set = PinSet::default();
         set.pins.insert("vault".into(), pin);
 
-        let (_, eff) = set
-            .check_gated_store("vault", &store_dir, &plugin_dir, None)
-            .unwrap();
-        assert_eq!(eff, Level::Touch);
-
-        // User config can raise level, never lower it.
-        let (_, eff) = set
-            .check_gated_store("vault", &store_dir, &plugin_dir, Some(Level::Open))
-            .unwrap();
-        assert_eq!(eff, Level::Touch);
-        let (_, eff) = set
-            .check_gated_store("vault", &store_dir, &plugin_dir, Some(Level::Session))
-            .unwrap();
-        assert_eq!(eff, Level::Session);
-
-        // Wrong directory inode is refused.
+        let store_id = dev_ino(&store_dir).unwrap();
         let other_dir = dir.path().join("other");
         std::fs::create_dir(&other_dir).unwrap();
+        let other_id = dev_ino(&other_dir).unwrap();
+
+        // Wrong directory inode is refused before plugin check.
         assert!(matches!(
-            set.check_gated_store("vault", &other_dir, &plugin_dir, None),
+            set.check_gated_store("vault", &other_dir, other_id, &plugin_dir, "yubikey", None),
             Err(BackendError::PinMismatch { .. })
         ));
+
+        // When unprivileged without SECRIT_TEST_ALLOW_USER_PIN, user-owned
+        // plugin binary fails the root trust check.
+        if rustix::process::getuid().as_raw() != 0 && !crate::testhook::allow_user_pin() {
+            assert!(matches!(
+                set.check_gated_store("vault", &store_dir, store_id, &plugin_dir, "yubikey", None),
+                Err(BackendError::PinMismatch { .. })
+            ));
+        }
+
+        // Effective level calculation: user config can raise, never lower.
+        assert_eq!(effective_level(None, Level::Touch), Level::Touch);
+        assert_eq!(
+            effective_level(Some(Level::Open), Level::Touch),
+            Level::Touch
+        );
+        assert_eq!(
+            effective_level(Some(Level::Session), Level::Touch),
+            Level::Session
+        );
 
         // Aliasing a pinned directory under another store name is refused.
         assert!(matches!(
-            set.check_unpinned_store("alias", &store_dir),
+            set.check_unpinned_store("alias", Some(&store_dir)),
             Err(BackendError::PinMismatch { .. })
         ));
-        // Redefining a pinned store name as unpinned is refused.
+        // Redefining a pinned store name as unpinned (even without a dir) is refused.
         assert!(matches!(
-            set.check_unpinned_store("vault", &other_dir),
+            set.check_unpinned_store("vault", None),
+            Err(BackendError::PinMismatch { .. })
+        ));
+        assert!(matches!(
+            set.check_unpinned_store("vault", Some(&other_dir)),
             Err(BackendError::PinMismatch { .. })
         ));
         // Unrelated store & dir passes.
-        assert!(set.check_unpinned_store("main", &other_dir).is_ok());
+        assert!(set.check_unpinned_store("main", Some(&other_dir)).is_ok());
+        assert!(set.check_unpinned_store("main", None).is_ok());
     }
 
     #[test]
-    fn min_level_below_touch_is_refused() {
+    fn min_level_below_touch_and_bad_store_names_are_refused() {
         let raw = RawStorePin {
             dir: "/vault".into(),
             recipients: vec!["age1a".into()],
@@ -573,5 +673,45 @@ mod tests {
             validate_raw_pin("vault", raw, Path::new("/etc/secrit/pins.toml")),
             Err(BackendError::PinMismatch { .. })
         ));
+
+        for bad_name in ["", ".", "..", "a/b", "a=b", "a\nb", "a b", "a\0b"] {
+            let raw = RawStorePin {
+                dir: "/vault".into(),
+                recipients: vec!["age1a".into()],
+                plugin: "/bin/age-plugin-yubikey".into(),
+                min_level: Level::Touch,
+                attestation_digest: None,
+                manifest_verify_key: "ssh-ed25519 AAAA".into(),
+            };
+            assert!(
+                matches!(
+                    validate_raw_pin(bad_name, raw, Path::new("/etc/secrit/pins.toml")),
+                    Err(BackendError::PinMismatch { .. })
+                ),
+                "expected refusal for store name {bad_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nix_pin_snippet_escapes_special_chars() {
+        let snippet = nix_pin_snippet(
+            "v\"\\${x}",
+            Path::new("/a/b\"c/${d}"),
+            &["age1a\"${b}\\c".into()],
+            Path::new("/p/age-plugin-${x}"),
+            Level::Touch,
+            Some("sha256:${bad}\""),
+            "ssh-ed25519 AAAA\"${k}",
+        );
+        assert!(
+            !snippet.contains("${x}") || snippet.contains("\\${x}"),
+            "{snippet}"
+        );
+        assert!(snippet.contains("\\\""), "{snippet}");
+        assert!(snippet.contains("\\\\"), "{snippet}");
+        assert!(snippet.contains("\\${d}"), "{snippet}");
+        assert!(snippet.contains("\\${bad}"), "{snippet}");
+        assert!(snippet.contains("\\${k}"), "{snippet}");
     }
 }

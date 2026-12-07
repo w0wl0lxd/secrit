@@ -120,7 +120,16 @@ fn store_checks(
 /// The rows of the key sources (v0.2 plan 6.2). The age key row stays
 /// when the store uses an age key file, or names no key source at all.
 fn key_source_rows(r: &mut Report, name: &dyn Fn(&str) -> String, backend: &SopsBackend) {
-    let keys = backend.runner.keys();
+    key_source_rows_for(r, name, backend.runner.keys());
+}
+
+/// Shared key-source rows for both single-file and per-name directory sops
+/// stores.
+pub(super) fn key_source_rows_for(
+    r: &mut Report,
+    name: &dyn Fn(&str) -> String,
+    keys: &super::keys::KeySources,
+) {
     let other = keys.ssh_key().is_some() || keys.key_cmd().is_some() || keys.plugin().is_some();
     if keys.age_key_file().is_some() || !other {
         let (status, detail) = age_key(keys.age_key_file());

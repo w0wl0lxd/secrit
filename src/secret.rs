@@ -23,8 +23,12 @@ pub enum InputError {
     Empty,
     #[error("the value is larger than {MAX_VALUE_BYTES} bytes")]
     TooLarge,
-    #[error("the value is not valid UTF-8; binary values need --binary (v0.2)")]
+    #[error("the value is not valid UTF-8; binary values need --binary")]
     NotUtf8,
+    #[error(
+        "a binary value must be piped or redirected; terminal input is not allowed with --binary"
+    )]
+    BinaryNeedsPipe,
     #[error("the value has a newline; use --multiline (or --raw for piped input)")]
     NewlineNeedsMultiline,
     #[error(
@@ -106,13 +110,16 @@ impl fmt::Debug for SecretValue {
     }
 }
 
-/// How `store` treats newlines in the input.
+/// How `store` reads and validates the input.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InputMode {
     /// Allow `\n` inside the value.
     pub multiline: bool,
     /// Keep piped bytes exactly, including a trailing newline. Implies `multiline`.
     pub raw: bool,
+    /// Keep piped bytes exactly up to 64 KiB, with no UTF-8 or
+    /// control-character checks; terminal input is refused (v0.2 plan 7.3).
+    pub binary: bool,
 }
 
 impl InputMode {
@@ -123,9 +130,13 @@ impl InputMode {
 
 /// Read the value: a no-echo prompt on `/dev/tty` when stdin is a terminal,
 /// else stdin to EOF. Both wait in `poll`, so a deferred signal stops them.
+/// `--binary` refuses a terminal: binary values come from a pipe or a file.
 pub fn read_value(name: &Name, mode: InputMode) -> Result<SecretValue, InputError> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
+        if mode.binary {
+            return Err(InputError::BinaryNeedsPipe);
+        }
         read_from_tty(name, mode)
     } else {
         let mut wait = || tty::wait_readable(io::stdin()).map_err(InputError::from);
@@ -180,7 +191,7 @@ fn read_piped(
             Err(e) => return Err(e.into()),
         }
     }
-    if !mode.raw {
+    if !mode.raw && !mode.binary {
         if buf[..len].ends_with(b"\r\n") {
             len -= 2;
         } else if buf[..len].ends_with(b"\n") {
@@ -266,6 +277,7 @@ fn read_multiline_from_tty(tty: &std::fs::File, name: &Name) -> Result<SecretVal
         InputMode {
             multiline: true,
             raw: false,
+            binary: false,
         },
     )?;
     let mut bytes = std::mem::take(&mut *buf);
@@ -273,10 +285,14 @@ fn read_multiline_from_tty(tty: &std::fs::File, name: &Name) -> Result<SecretVal
     Ok(SecretValue::new(bytes))
 }
 
-/// Check the content rules of PLAN section 7.2.
+/// Check the content rules of PLAN section 7.2 (and v0.2 plan 7.3 for
+/// `--binary`: arbitrary non-empty bytes up to [`MAX_VALUE_BYTES`]).
 pub fn validate(bytes: &[u8], mode: InputMode) -> Result<(), InputError> {
     if bytes.is_empty() {
         return Err(InputError::Empty);
+    }
+    if mode.binary {
+        return Ok(());
     }
     let s = std::str::from_utf8(bytes).map_err(|_| InputError::NotUtf8)?;
     let mut chars = s.chars().peekable();
@@ -300,14 +316,22 @@ mod tests {
     const LINE: InputMode = InputMode {
         multiline: false,
         raw: false,
+        binary: false,
     };
     const MULTI: InputMode = InputMode {
         multiline: true,
         raw: false,
+        binary: false,
     };
     const RAW: InputMode = InputMode {
         multiline: true,
         raw: true,
+        binary: false,
+    };
+    const BIN: InputMode = InputMode {
+        multiline: false,
+        raw: false,
+        binary: true,
     };
 
     fn read(input: &[u8], mode: InputMode) -> Result<SecretValue, InputError> {
@@ -426,6 +450,19 @@ mod tests {
             writer.join().unwrap();
             assert_eq!(v.expose().len(), len);
         }
+    }
+
+    #[test]
+    fn binary_mode_keeps_arbitrary_bytes_up_to_the_cap() {
+        let raw = [0x00, 0xff, 0x07, b'\r', b'\n', b'a', 0x00, b'\n'];
+        assert!(read(&raw, BIN).unwrap().ct_eq(&raw));
+        assert_eq!(read(b"", BIN).unwrap_err(), InputError::Empty);
+        let at_cap: Vec<u8> = (0..MAX_VALUE_BYTES)
+            .map(|i| u8::try_from(i & 0xff).unwrap())
+            .collect();
+        assert!(read(&at_cap, BIN).unwrap().ct_eq(&at_cap));
+        let over = vec![0u8; MAX_VALUE_BYTES + 1];
+        assert_eq!(read(&over, BIN).unwrap_err(), InputError::TooLarge);
     }
 
     #[test]

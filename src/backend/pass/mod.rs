@@ -30,8 +30,8 @@ use zeroize::{Zeroize, Zeroizing};
 use self::gpg::{Gpg, Recipient};
 use super::atomic::{self, FileEdit, FileStore};
 use super::{
-    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, Target, WireSource,
-    WriteReport,
+    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, Target, ValueKind,
+    WireSource, WriteReport,
 };
 use crate::config::{BackendKind, Env, PassStore, PassValue, Pinentry};
 use crate::lock::{self, RuntimeDir};
@@ -423,9 +423,11 @@ impl Backend for PassBackend {
     fn capabilities(&self) -> Capabilities {
         // A nested pass entry (`a/b`) is a later slice; `list` shows one
         // that another tool wrote, but `store` and `get` refuse the name.
+        // Binary values are off on pass (v0.2 plan 6.4).
         Capabilities {
             nested_names: false,
             backups: true,
+            binary_values: false,
         }
     }
 
@@ -459,7 +461,8 @@ impl Backend for PassBackend {
         self.entry_exists(name)
     }
 
-    fn check_put(&self, name: &Name, mode: PutMode) -> Result<(), BackendError> {
+    fn check_put(&self, name: &Name, mode: PutMode, kind: ValueKind) -> Result<(), BackendError> {
+        self.capabilities().check_value_kind(kind, &self.location)?;
         let resolved = self.recipients(name)?;
         if mode == PutMode::CreateOnly && self.entry_exists(name)? {
             return Err(BackendError::Exists {

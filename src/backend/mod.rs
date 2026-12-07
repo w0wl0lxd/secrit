@@ -20,12 +20,20 @@ use crate::tools::{self, Program, ResolvedTool, ToolSource};
 
 use self::pass::PassBackend;
 use self::secret_service::SecretServiceBackend;
-use self::sops::{SopsBackend, SopsFormat};
+use self::sops::{SopsBackend, SopsDirBackend, SopsFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutMode {
     CreateOnly,
     Replace,
+}
+
+/// Whether `store` writes a text value or raw binary bytes (v0.2 plan 5.1,
+/// 7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    Text,
+    Binary,
 }
 
 /// What a write did besides the write itself.
@@ -44,6 +52,9 @@ pub struct Capabilities {
     /// `store --replace` and `rm` keep a ciphertext backup of the old
     /// value. Without one, both say so and ask first (T55, Q37).
     pub backups: bool,
+    /// `store --binary` writes arbitrary bytes (up to 64 KiB) without
+    /// UTF-8 or control-character checks (v0.2 plan 7.3).
+    pub binary_values: bool,
 }
 
 impl Capabilities {
@@ -54,6 +65,22 @@ impl Capabilities {
             return Err(BackendError::Capability {
                 location: location.clone(),
                 what: "nested names (a name with '/')",
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse `ValueKind::Binary` when the store cannot hold binary values
+    /// (v0.2 plan 5.2, 7.3, Q22). Exit 3, before any input.
+    pub fn check_value_kind(
+        self,
+        kind: ValueKind,
+        location: &Location,
+    ) -> Result<(), BackendError> {
+        if kind == ValueKind::Binary && !self.binary_values {
+            return Err(BackendError::Capability {
+                location: location.clone(),
+                what: "binary values (--binary); use a store with format = \"binary\" (or Secret Service)",
             });
         }
         Ok(())
@@ -72,10 +99,17 @@ pub trait Backend {
     /// Must not decrypt.
     fn exists(&self, name: &Name) -> Result<bool, BackendError>;
     /// The checks of a put that need no value: NAME is not in the file yet
-    /// (for `CreateOnly`), and the file's own rules would encrypt it.
-    /// `store` runs them before it reads the value, so nobody types a value
-    /// that will be refused (PLAN 4.1, step 1). Must not decrypt.
-    fn check_put(&self, name: &Name, mode: PutMode) -> Result<(), BackendError>;
+    /// (for `CreateOnly`), the value kind is supported, and the file's own
+    /// rules would encrypt it. `store` runs them before it reads the value,
+    /// so nobody types a value that will be refused (PLAN 4.1, step 1).
+    /// Must not decrypt.
+    fn check_put(&self, name: &Name, mode: PutMode, kind: ValueKind) -> Result<(), BackendError>;
+    /// The recipients that a new entry for `name` will be encrypted to,
+    /// for the write-gate prompt of a create in a binary store (v0.2 plan
+    /// 4.2, 6.1.4). Populated by `check_put` when applicable.
+    fn create_recipients(&self) -> Option<Vec<String>> {
+        None
+    }
     /// The checks of a remove that `rm` runs before it asks: NAME is in the
     /// file, and no other entry is cleartext. Must not decrypt.
     fn check_remove(&self, name: &Name) -> Result<(), BackendError>;
@@ -168,10 +202,17 @@ pub fn open_with(
     match &store.backend {
         BackendConfig::Sops(sops) => {
             let path = tool(tools::SOPS, &config.tools.sops)?;
-            Ok(Box::new(
-                SopsBackend::new(sops, path, config.lock_timeout, env)?
-                    .with_store_name(&store.name),
-            ))
+            if sops.is_dir() {
+                Ok(Box::new(
+                    SopsDirBackend::new(sops, path, config.lock_timeout, env)
+                        .with_store_name(&store.name),
+                ))
+            } else {
+                Ok(Box::new(
+                    SopsBackend::new(sops, path, config.lock_timeout, env)?
+                        .with_store_name(&store.name),
+                ))
+            }
         }
         BackendConfig::SecretService(ss) => Ok(Box::new(SecretServiceBackend::new(
             &store.name,
@@ -734,10 +775,17 @@ mod tests {
         let flat = Capabilities {
             nested_names: false,
             backups: true,
+            binary_values: false,
         };
         let nested = Capabilities {
             nested_names: true,
             backups: true,
+            binary_values: false,
+        };
+        let binary = Capabilities {
+            nested_names: false,
+            backups: true,
+            binary_values: true,
         };
         let ab = Name::parse("a/b").unwrap();
         let e = flat.check_name(&ab, &file()).unwrap_err();
@@ -748,6 +796,13 @@ mod tests {
         );
         assert!(flat.check_name(&tok(), &file()).is_ok());
         assert!(nested.check_name(&ab, &file()).is_ok());
+        assert!(flat.check_value_kind(ValueKind::Text, &file()).is_ok());
+        let e = flat
+            .check_value_kind(ValueKind::Binary, &file())
+            .unwrap_err();
+        assert_eq!(e.exit(), Exit::Refused);
+        assert!(e.to_string().contains("binary"), "{e}");
+        assert!(binary.check_value_kind(ValueKind::Binary, &file()).is_ok());
         let e = BackendError::KeyPath {
             name: ab,
             location: file(),

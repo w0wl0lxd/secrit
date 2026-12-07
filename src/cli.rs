@@ -60,6 +60,9 @@ pub enum Command {
         /// Keep piped bytes exactly, including a trailing newline (implies --multiline)
         #[arg(long)]
         raw: bool,
+        /// Store raw binary bytes up to 64 KiB from stdin (pipe or file only; needs a binary-capable store)
+        #[arg(long, conflicts_with_all = ["multiline", "raw"])]
+        binary: bool,
         /// Caught only to refuse it: values never go on the command line.
         #[arg(hide = true, num_args = 0.., trailing_var_arg = true)]
         extra: Vec<OsString>,
@@ -97,7 +100,10 @@ pub enum Command {
         /// The sops file to create [default: the store file from the config]
         #[arg(long, value_name = "PATH")]
         sops_file: Option<PathBuf>,
-        /// The sops file format [default: the config, else json for a .json file, dotenv for a .env file, ini for an .ini file, else yaml]
+        /// The sops directory to create for binary or yaml-dir stores [default: the store dir from the config]
+        #[arg(long, value_name = "PATH", conflicts_with = "sops_file")]
+        sops_dir: Option<PathBuf>,
+        /// The sops store format [default: the config, else json for a .json file, dotenv for a .env file, ini for an .ini file, else yaml]
         #[arg(long, value_enum)]
         format: Option<SopsFormat>,
         /// The .sops.yaml to use [default: the nearest one upward from the sops file]

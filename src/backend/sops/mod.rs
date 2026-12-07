@@ -6,6 +6,7 @@
 //! checks a store file, `edit.rs` is one `store` or `rm` on it, and
 //! `doctor.rs` gives the `doctor` rows of a sops store.
 
+mod dir;
 mod doctor;
 mod edit;
 mod format;
@@ -27,8 +28,8 @@ use self::keys::KeySources;
 use self::runner::{MAX_NEW_FILE_BYTES, Runner};
 use super::atomic::{self, FileStore};
 use super::{
-    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, Target, WireSource,
-    WriteReport,
+    Backend, BackendError, Capabilities, DoctorCtx, Location, PutMode, Target, ValueKind,
+    WireSource, WriteReport,
 };
 #[cfg(test)]
 use crate::config::SopsKeys;
@@ -38,6 +39,7 @@ use crate::paths;
 use crate::report::Report;
 use crate::secret::SecretValue;
 
+pub use self::dir::SopsDirBackend;
 pub use self::format::SopsFormat;
 pub use self::runner::MIN_SOPS;
 pub(crate) use self::runner::redact;
@@ -289,6 +291,7 @@ impl Backend for SopsBackend {
         Capabilities {
             nested_names: self.format.nested_names(),
             backups: true,
+            binary_values: false,
         }
     }
 
@@ -309,7 +312,8 @@ impl Backend for SopsBackend {
         Ok(matches!(lookup(&doc.entries, &path), Slot::Value(_)))
     }
 
-    fn check_put(&self, name: &Name, mode: PutMode) -> Result<(), BackendError> {
+    fn check_put(&self, name: &Name, mode: PutMode, kind: ValueKind) -> Result<(), BackendError> {
+        self.capabilities().check_value_kind(kind, &self.location)?;
         let doc = self.read_doc_to_write()?;
         // v0.2 S8: key source checks; set and readback decrypt.
         self.runner.keys().preflight(&doc.meta)?;
@@ -426,11 +430,17 @@ impl TempIgnore {
 
     /// The temp copies of `store`, from its config alone.
     pub fn of(store: &SopsStore) -> Self {
-        Self::new(&store.file, SopsFormat::of_file(store.format, &store.file))
+        let format = store.resolved_format();
+        if format.is_dir() {
+            let ext = format.temp_ext();
+            Self::new(&store.file.join(format!("sample.{ext}")), format)
+        } else {
+            Self::new(&store.file, format)
+        }
     }
 }
 
-fn nearest_sops_config(dir: &Path) -> Option<PathBuf> {
+pub(super) fn nearest_sops_config(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .map(|a| a.join(".sops.yaml"))
         .find(|p| p.is_file())
@@ -450,7 +460,9 @@ mod tests {
         let b = backend_for(tmp.path(), &format!("{BASE}x_unencrypted: plain\n"));
         let z = Name::parse("z").unwrap();
         let a = Name::parse("a").unwrap();
-        let e = b.check_put(&z, PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&z, PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(
             e.to_string().contains("'x_unencrypted' is not encrypted"),
             "{e}"
@@ -465,7 +477,10 @@ mod tests {
         // removes it.
         let b = backend_for(tmp.path(), &format!("{BASE}e: plain\n"));
         let e_name = Name::parse("e").unwrap();
-        assert!(b.check_put(&e_name, PutMode::Replace).is_ok());
+        assert!(
+            b.check_put(&e_name, PutMode::Replace, ValueKind::Text)
+                .is_ok()
+        );
         assert!(b.check_remove(&e_name).is_ok());
         let e = b.check_remove(&z).unwrap_err();
         assert!(matches!(e, BackendError::Missing { .. }), "{e}");
@@ -485,7 +500,10 @@ mod tests {
         let b = backend_for(tmp.path(), &format!("{BASE}e: \"\"\n"));
         let z = Name::parse("z").unwrap();
         let a = Name::parse("a").unwrap();
-        assert!(b.check_put(&z, PutMode::CreateOnly).is_ok());
+        assert!(
+            b.check_put(&z, PutMode::CreateOnly, ValueKind::Text)
+                .is_ok()
+        );
         assert!(b.check_remove(&a).is_ok());
         assert!(b.inspect().unwrap().plaintext.is_empty());
 
@@ -637,12 +655,19 @@ mod tests {
             ]
         );
         for ok in ["s/new", "t/k", "DEFAULT/k", "empty/k", "SOPS/k"] {
-            assert!(b.check_put(&name(ok), PutMode::CreateOnly).is_ok(), "{ok}");
+            assert!(
+                b.check_put(&name(ok), PutMode::CreateOnly, ValueKind::Text)
+                    .is_ok(),
+                "{ok}"
+            );
         }
-        assert!(b.check_put(&name("s/k"), PutMode::Replace).is_ok());
+        assert!(
+            b.check_put(&name("s/k"), PutMode::Replace, ValueKind::Text)
+                .is_ok()
+        );
         for mode in [PutMode::CreateOnly, PutMode::Replace] {
             for bad in ["k", "top", "a/b/c", "s/k/deep", "a.b/k", "s/a-b", "s/0k"] {
-                let e = b.check_put(&name(bad), mode).unwrap_err();
+                let e = b.check_put(&name(bad), mode, ValueKind::Text).unwrap_err();
                 assert!(
                     matches!(e, BackendError::Name(NameError::NotSectionKey)),
                     "{bad}: {e}"
@@ -651,7 +676,7 @@ mod tests {
                 assert_eq!(e.exit(), Exit::Refused);
             }
             for bad in ["sops/k", "sops/mac"] {
-                let e = b.check_put(&name(bad), mode).unwrap_err();
+                let e = b.check_put(&name(bad), mode, ValueKind::Text).unwrap_err();
                 assert!(
                     matches!(e, BackendError::Name(NameError::ReservedSection)),
                     "{bad}: {e}"
@@ -660,12 +685,16 @@ mod tests {
             }
         }
         // A section holds other names, so it is no name to write.
-        let e = b.check_put(&name("s"), PutMode::Replace).unwrap_err();
+        let e = b
+            .check_put(&name("s"), PutMode::Replace, ValueKind::Text)
+            .unwrap_err();
         assert_eq!(e.exit(), Exit::Refused);
         // The file sets unencrypted_suffix = _pub in the `[sops]` section.
         // secrit tests each segment, as for a nested name of a YAML store.
         for bad in ["s/tok_pub", "app_pub/k"] {
-            let e = b.check_put(&name(bad), PutMode::CreateOnly).unwrap_err();
+            let e = b
+                .check_put(&name(bad), PutMode::CreateOnly, ValueKind::Text)
+                .unwrap_err();
             assert!(
                 matches!(e, BackendError::Name(NameError::UnencryptedSuffix { .. })),
                 "{bad}: {e}"
@@ -688,11 +717,15 @@ mod tests {
         assert_eq!(b.format, SopsFormat::Dotenv);
         assert_eq!(b.list().unwrap(), ["A", "EMPTY"]);
         for ok in ["TOKEN", "b2_C", "SOPS_X", "xsops_y"] {
-            assert!(b.check_put(&name(ok), PutMode::CreateOnly).is_ok(), "{ok}");
+            assert!(
+                b.check_put(&name(ok), PutMode::CreateOnly, ValueKind::Text)
+                    .is_ok(),
+                "{ok}"
+            );
         }
         for mode in [PutMode::CreateOnly, PutMode::Replace] {
             for bad in ["sops_x", "sops_mac", "sops_age__list_0__map_enc"] {
-                let e = b.check_put(&name(bad), mode).unwrap_err();
+                let e = b.check_put(&name(bad), mode, ValueKind::Text).unwrap_err();
                 assert!(
                     matches!(e, BackendError::Name(NameError::MetadataPrefix)),
                     "{bad}: {e}"
@@ -701,7 +734,7 @@ mod tests {
                 assert_eq!(e.exit(), Exit::Refused);
             }
             for bad in ["a.b", "a-b", "0a", "a/b"] {
-                let e = b.check_put(&name(bad), mode).unwrap_err();
+                let e = b.check_put(&name(bad), mode, ValueKind::Text).unwrap_err();
                 assert!(
                     matches!(e, BackendError::Name(NameError::NotVariable)),
                     "{bad}: {e}"
@@ -710,11 +743,13 @@ mod tests {
             }
         }
         // The name `sops` stays reserved, as in every sops format.
-        let e = b.check_put(&name("sops"), PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&name("sops"), PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(matches!(e, BackendError::Name(NameError::Reserved)), "{e}");
         // The file sets unencrypted_suffix = _pub in a flat metadata line.
         let e = b
-            .check_put(&name("tok_pub"), PutMode::CreateOnly)
+            .check_put(&name("tok_pub"), PutMode::CreateOnly, ValueKind::Text)
             .unwrap_err();
         assert!(
             matches!(e, BackendError::Name(NameError::UnencryptedSuffix { .. })),
@@ -724,7 +759,9 @@ mod tests {
         let e = b.check_remove(&name("sops_mac")).unwrap_err();
         assert!(matches!(e, BackendError::Missing { .. }), "{e}");
         assert!(b.check_remove(&name("A")).is_ok());
-        let e = b.check_put(&name("A"), PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&name("A"), PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(matches!(e, BackendError::Exists { .. }), "{e}");
         assert!(b.inspect().unwrap().plaintext.is_empty());
 
@@ -732,7 +769,8 @@ mod tests {
         let yaml = backend_for(tmp.path(), BASE);
         for ok in ["sops_x", "a.b", "0a"] {
             assert!(
-                yaml.check_put(&name(ok), PutMode::CreateOnly).is_ok(),
+                yaml.check_put(&name(ok), PutMode::CreateOnly, ValueKind::Text)
+                    .is_ok(),
                 "{ok}"
             );
         }
@@ -774,10 +812,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let b = backend_for(tmp.path(), BASE);
         for ok in ["app/sops", "x/y/z", "sops.x", "q/sops"] {
-            assert!(b.check_put(&name(ok), PutMode::CreateOnly).is_ok(), "{ok}");
+            assert!(
+                b.check_put(&name(ok), PutMode::CreateOnly, ValueKind::Text)
+                    .is_ok(),
+                "{ok}"
+            );
         }
         for bad in ["sops", "sops/x"] {
-            let e = b.check_put(&name(bad), PutMode::CreateOnly).unwrap_err();
+            let e = b
+                .check_put(&name(bad), PutMode::CreateOnly, ValueKind::Text)
+                .unwrap_err();
             assert!(
                 matches!(e, BackendError::Name(NameError::Reserved)),
                 "{bad}: {e}"
@@ -785,7 +829,9 @@ mod tests {
             assert_eq!(e.exit(), Exit::Refused);
         }
         for bad in ["x_unencrypted", "p_unencrypted/k", "q/b_unencrypted/c"] {
-            let e = b.check_put(&name(bad), PutMode::CreateOnly).unwrap_err();
+            let e = b
+                .check_put(&name(bad), PutMode::CreateOnly, ValueKind::Text)
+                .unwrap_err();
             assert!(
                 matches!(e, BackendError::Name(NameError::UnencryptedSuffix { .. })),
                 "{bad}: {e}"
@@ -796,19 +842,28 @@ mod tests {
         let suffix = BASE.replace("  version:", "  unencrypted_suffix: _pub\n  version:");
         let b = backend_for(tmp.path(), &suffix);
         let e = b
-            .check_put(&name("x_pub/k"), PutMode::CreateOnly)
+            .check_put(&name("x_pub/k"), PutMode::CreateOnly, ValueKind::Text)
             .unwrap_err();
         assert!(e.to_string().contains("_pub"), "{e}");
-        assert!(b.check_put(&name("x/k"), PutMode::CreateOnly).is_ok());
+        assert!(
+            b.check_put(&name("x/k"), PutMode::CreateOnly, ValueKind::Text)
+                .is_ok()
+        );
 
         // sops encrypts a leaf when any key on its path ends with the
         // encrypted_suffix.
         let enc = BASE.replace("  version:", "  encrypted_suffix: _enc\n  version:");
         let b = backend_for(tmp.path(), &enc);
         for ok in ["g_enc/k", "g/k_enc", "x_enc"] {
-            assert!(b.check_put(&name(ok), PutMode::CreateOnly).is_ok(), "{ok}");
+            assert!(
+                b.check_put(&name(ok), PutMode::CreateOnly, ValueKind::Text)
+                    .is_ok(),
+                "{ok}"
+            );
         }
-        let e = b.check_put(&name("g/k"), PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&name("g/k"), PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(
             matches!(
                 e,
@@ -829,13 +884,13 @@ mod tests {
             ("a/b/c", PutMode::Replace),
             ("m/n/o", PutMode::CreateOnly),
         ] {
-            let e = b.check_put(&name(bad), mode).unwrap_err();
+            let e = b.check_put(&name(bad), mode, ValueKind::Text).unwrap_err();
             assert!(matches!(e, BackendError::KeyPath { .. }), "{bad}: {e}");
             assert!(e.to_string().contains("not a map"), "{bad}: {e}");
             assert_eq!(e.exit(), Exit::Refused);
         }
         for mode in [PutMode::CreateOnly, PutMode::Replace] {
-            let e = b.check_put(&name("m"), mode).unwrap_err();
+            let e = b.check_put(&name("m"), mode, ValueKind::Text).unwrap_err();
             assert!(
                 e.to_string().contains("holds other names under 'm/'"),
                 "{e}"
@@ -847,10 +902,18 @@ mod tests {
         assert_eq!(e.exit(), Exit::Refused);
 
         // A nested name that exists, and one that does not.
-        let e = b.check_put(&name("m/n"), PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&name("m/n"), PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(matches!(e, BackendError::Exists { .. }), "{e}");
-        assert!(b.check_put(&name("m/n"), PutMode::Replace).is_ok());
-        assert!(b.check_put(&name("m/x"), PutMode::CreateOnly).is_ok());
+        assert!(
+            b.check_put(&name("m/n"), PutMode::Replace, ValueKind::Text)
+                .is_ok()
+        );
+        assert!(
+            b.check_put(&name("m/x"), PutMode::CreateOnly, ValueKind::Text)
+                .is_ok()
+        );
         assert!(b.check_remove(&name("m/n")).is_ok());
         assert!(b.exists(&name("m/n")).unwrap());
         // Under a string, a name does not exist for `rm`.
@@ -867,24 +930,41 @@ mod tests {
         let b = backend_for(tmp.path(), BASE);
         let a = Name::parse("a").unwrap();
         let z = Name::parse("z").unwrap();
-        let e = b.check_put(&a, PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&a, PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(matches!(e, BackendError::Exists { .. }), "{e}");
         assert!(e.to_string().contains("main.yaml"), "{e}");
-        assert!(b.check_put(&a, PutMode::Replace).is_ok());
-        assert!(b.check_put(&z, PutMode::CreateOnly).is_ok());
+        assert!(b.check_put(&a, PutMode::Replace, ValueKind::Text).is_ok());
+        assert!(
+            b.check_put(&z, PutMode::CreateOnly, ValueKind::Text)
+                .is_ok()
+        );
+        // Binary values are refused on YAML stores with exit 3.
+        let e = b
+            .check_put(&z, PutMode::CreateOnly, ValueKind::Binary)
+            .unwrap_err();
+        assert_eq!(e.exit(), Exit::Refused);
+        assert!(e.to_string().contains("binary"), "{e}");
 
         let regex = BASE.replace("  version:", "  unencrypted_regex: ^pub\n  version:");
         let b = backend_for(tmp.path(), &regex);
-        let e = b.check_put(&z, PutMode::CreateOnly).unwrap_err();
+        let e = b
+            .check_put(&z, PutMode::CreateOnly, ValueKind::Text)
+            .unwrap_err();
         assert!(e.to_string().contains("unencrypted_regex"), "{e}");
         assert_eq!(e.exit(), Exit::Refused);
 
         let suffix = BASE.replace("  version:", "  unencrypted_suffix: _pub\n  version:");
         let b = backend_for(tmp.path(), &suffix);
         let e = b
-            .check_put(&Name::parse("tok_pub").unwrap(), PutMode::Replace)
+            .check_put(
+                &Name::parse("tok_pub").unwrap(),
+                PutMode::Replace,
+                ValueKind::Text,
+            )
             .unwrap_err();
         assert!(e.to_string().contains("_pub"), "{e}");
-        assert!(b.check_put(&z, PutMode::Replace).is_ok());
+        assert!(b.check_put(&z, PutMode::Replace, ValueKind::Text).is_ok());
     }
 }

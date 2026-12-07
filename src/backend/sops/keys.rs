@@ -1028,6 +1028,14 @@ impl Plugin {
         Ok(())
     }
 
+    /// The recipient string from the plugin stub (`# Recipient:` comment),
+    /// if present. Used by `yaml-dir` stores with a plugin identity to
+    /// encrypt without reading `.sops.yaml` (v0.2 plan 6.1.6).
+    pub fn stub_recipient(&self) -> Result<Option<String>, BackendError> {
+        let stub = self.read_stub()?;
+        Ok(stub.recipient)
+    }
+
     /// The public keys of the plain identities in [`Plugin::plain_sources`].
     fn plain_recipients(&self) -> Vec<String> {
         let mut out = Vec::new();

@@ -8,6 +8,25 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `secrit store --binary NAME`, binary sops stores (`format = "binary"`), and per-name YAML
+  sops stores (`format = "yaml-dir"`) (v0.2 plan S9).
+  - `store --binary` reads up to 64 KiB of raw bytes from stdin (pipe or file only;
+    terminal input is refused) and is refused with exit 3 on stores without binary support
+    (`Capabilities::binary_values`, `ValueKind::Binary`). `get --stdout` writes exact bytes;
+    the reveal screen shows `NAME (N bytes, binary)` and base64.
+  - `format = "binary"` stores one sops binary file per name (`<dir>/<NAME>.bin`, `dir` in
+    config), raises the encrypt stdout cap to fit a 64 KiB binary value plus metadata,
+    refuses `store --replace` when `.sops.yaml` recipients differ from the existing file
+    (T53), lists recipients in the write-gate create prompt, and refuses a plugin identity
+    because sops binary files have no key-path name binding.
+  - `format = "yaml-dir"` stores one sops YAML file per name (`<dir>/<NAME>.yaml`, mode
+    0700), refuses a file whose YAML key does not match its file name before running sops
+    (T67), encrypts every write fresh with explicit `--age` and `--config /dev/null` (T76),
+    and verifies readback using an ephemeral in-memory X25519 recipient whose stanza is
+    removed before moving the file into place.
+  - `secrit init --format binary|yaml-dir --sops-dir PATH` creates the store directory and
+    prints the `[^/]+\.bin$` rule for binary stores; `secrit wire` emits per-name stanzas
+    with `format = "binary"` or `format = "yaml"`.
 - Install without Nix, `PATH` tool trust, shim refusal, Linux `/run/user/<uid>` lock
   fallback, and CI release builds (v0.2 plan S16):
   - `sops`, `age-keygen` and `gpg` resolved from `PATH` pass the same ownership and mode

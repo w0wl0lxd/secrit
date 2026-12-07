@@ -173,6 +173,29 @@ pub enum Command {
     },
     /// Sign the manifest of a gated yaml-dir store (one signing touch)
     Sign,
+    /// Encrypt one per-name YAML file from stdin to explicit recipients (no key, no tty, no touch)
+    Seal {
+        /// The secret name: one segment (A-Z, a-z, 0-9, '.', '_' and '-', at most 128 bytes)
+        name: String,
+        /// File of age recipients (one per line; '#' starts a comment). Overrides the store's root pin.
+        #[arg(long, value_name = "FILE")]
+        recipients: Option<PathBuf>,
+        /// Write ciphertext to a new file (O_EXCL, mode 0600, never overwrites); default: stdout
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Allow newlines in the value read from stdin
+        #[arg(long)]
+        multiline: bool,
+        /// Keep piped bytes exactly, including a trailing newline (implies --multiline)
+        #[arg(long)]
+        raw: bool,
+        /// Refused on seal (binary files have no name binding; exit 3)
+        #[arg(long, conflicts_with_all = ["multiline", "raw"])]
+        binary: bool,
+        /// Caught only to refuse it: values never go on the command line.
+        #[arg(hide = true, num_args = 0.., trailing_var_arg = true)]
+        extra: Vec<OsString>,
+    },
     /// Check the setup; read-only, decrypts nothing
     Doctor {
         /// Print the result as JSON
@@ -412,6 +435,47 @@ mod tests {
         let cli = Cli::try_parse_from(["secrit", "ls", "--store", "x", "-q"]).unwrap();
         assert_eq!(cli.store.as_deref(), Some("x"));
         assert!(cli.quiet);
+    }
+
+    #[test]
+    fn seal_flags_and_extra_positional() {
+        let cli = Cli::try_parse_from([
+            "secrit",
+            "seal",
+            "db_pass",
+            "--store",
+            "vault",
+            "--recipients",
+            "/etc/r.txt",
+            "--out",
+            "/tmp/db_pass.yaml",
+            "--raw",
+        ])
+        .unwrap();
+        assert_eq!(cli.store.as_deref(), Some("vault"));
+        assert!(matches!(
+            cli.command,
+            Command::Seal {
+                ref name,
+                recipients: Some(_),
+                out: Some(_),
+                multiline: false,
+                raw: true,
+                binary: false,
+                ref extra,
+            } if name == "db_pass" && extra.is_empty()
+        ));
+
+        // Extra positional value on argv is caught so seal refuses it cleanly.
+        let cli = Cli::try_parse_from(["secrit", "seal", "N", "hunter2"]).unwrap();
+        match cli.command {
+            Command::Seal { extra, .. } => assert_eq!(extra.len(), 1),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // --binary conflicts with --raw and --multiline.
+        assert!(Cli::try_parse_from(["secrit", "seal", "N", "--binary", "--raw"]).is_err());
+        assert!(Cli::try_parse_from(["secrit", "seal", "N", "--binary", "--multiline"]).is_err());
     }
 
     #[test]

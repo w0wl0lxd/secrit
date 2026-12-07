@@ -245,6 +245,28 @@ fn dispatch_simple(
         Command::Rm { name, yes } => run_named(&name, ctx_for, |c, n| cmd::rm::run(c, n, yes)),
         cmd @ Command::Init { .. } => dispatch_init(cmd, config, store, quiet),
         Command::Sign => cmd::sign::run(config, store, quiet),
+        Command::Seal {
+            name,
+            recipients,
+            out,
+            multiline,
+            raw,
+            binary,
+            extra,
+        } => cmd::seal::run(
+            config,
+            store,
+            quiet,
+            &cmd::seal::SealArgs {
+                name,
+                recipients,
+                out,
+                multiline,
+                raw,
+                binary,
+                extra,
+            },
+        ),
         Command::Doctor { json } => cmd::doctor::run(config, store, json, quiet, hardened),
         Command::Wire {
             name,

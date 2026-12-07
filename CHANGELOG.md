@@ -8,6 +8,25 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- `secrit seal NAME [--store X] [--recipients FILE] [--out PATH] [--multiline] [--raw]`
+  for encrypt-only per-name `yaml-dir` sops file production (v0.2 plan 6.7.10, slice S8c,
+  T62):
+  - Reads UTF-8 text from stdin into `SecretValue` (`Zeroizing`), refusing `--binary`
+    (exit 3) so key-path name binding (`{NAME: value}`) always holds.
+  - Resolves explicit age recipients strictly from `--recipients FILE` (trust-checked
+    file, one age recipient per line with `#` comments; rejects non-age keys, invalid
+    bech32, fido2-hmac v2, and plain user keys) or from the root-owned pin of `--store X`,
+    never from `.sops.yaml` or store metadata.
+  - Shares the `yaml-dir` encrypt and validation path in `src/backend/sops/dir.rs`
+    (`sops --config /dev/null encrypt --input-type json --output-type yaml --age ...`),
+    verifying exact top-level keys `{NAME, sops}` and exact age-only recipients with no
+    decryption identity, no `/dev/tty`, no write gate, and 0 touches.
+  - Writes ciphertext to stdout by default, or creates a new file at `--out PATH` with
+    `O_CREAT | O_EXCL | O_NOFOLLOW` (mode `0600`) plus file and parent-directory fsync,
+    refusing existing files and symlinks with exit 3 (T62).
+  - Added integration tests in `tests/seal.rs` covering `no_tty()` + `CLAUDECODE=1`,
+    CI/configless `--recipients FILE` mode, T62 refusal matrix, and gated-store
+    pre-sign refusal followed by `secrit sign` + `secrit get`.
 - Gated `yaml-dir` store with root-owned pins, signed manifests, `secrit sign`,
   `secrit init --gated`, and `nixosModules.default` (v0.2 plan 6.7, slice S8b; ships with
   `touch` as the default gated level while PC/SC `session` waits for owner hardware lab

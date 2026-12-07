@@ -189,6 +189,22 @@ impl KeySources {
         s
     }
 
+    /// Empty key sources for encrypt-only operations (`secrit seal`) that
+    /// pass no decryption identity to sops and run with an empty environment
+    /// (plus `plugin_dir` as `PATH` when encrypting to age plugin recipients).
+    #[must_use]
+    pub fn encrypt_only(plugin_dir: Option<PathBuf>) -> Self {
+        Self {
+            age_key_file: None,
+            ssh_key: None,
+            key_cmd: None,
+            plugin_dir,
+            plugin: None,
+            timeout: child::TIMEOUT,
+            checked: OnceLock::new(),
+        }
+    }
+
     /// The store name for the touch line.
     pub fn set_label(&mut self, name: &str) {
         if let Some(p) = &mut self.plugin {

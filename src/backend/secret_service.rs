@@ -661,6 +661,7 @@ impl Backend for SecretServiceBackend {
             nested_names: false,
             backups: false,
             binary_values: true,
+            gated: false,
         }
     }
 

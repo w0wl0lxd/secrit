@@ -179,7 +179,6 @@ pub fn write_gate(agent: Option<Agent>, tty_opens: bool) -> WriteGate {
 /// There is no typed-name path: it would train the owner to touch the token
 /// for a command that an agent started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "S8b adds the gated store"))]
 pub enum GatedDecrypt {
     Allow,
     RefuseAgent(Agent),
@@ -187,12 +186,7 @@ pub enum GatedDecrypt {
 }
 
 /// The decrypt gate of a gated store.
-///
-/// TODO(S8b): the gated store (`format = "yaml-dir"` with a `plugin`
-/// identity) calls this before sops runs, for `get`, `run` and every other
-/// decrypt. No store is gated before S8b, so nothing calls it yet.
 #[must_use]
-#[cfg_attr(not(test), expect(dead_code, reason = "S8b adds the gated store"))]
 pub fn gated_decrypt(agent: Option<Agent>, tty_opens: bool) -> GatedDecrypt {
     match (agent, tty_opens) {
         (Some(Agent::NoTty), _) | (_, false) => GatedDecrypt::RefuseNoTty,

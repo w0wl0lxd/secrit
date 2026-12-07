@@ -29,7 +29,7 @@
 //! on non-Linux systems such as macOS).
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -54,30 +54,36 @@ use super::format::{
 use super::keys::KeySources;
 use super::runner::{MAX_NEW_FILE_BYTES, Runner};
 use super::{MIN_SOPS, nearest_sops_config};
+use crate::agent::{self, GatedDecrypt};
 use crate::backend::atomic::{self, FileStore};
 use crate::backend::{
     Backend, BackendError, Capabilities, DoctorCtx, Location, MAX_RETRIES, PutMode, Target,
     ValueKind, WireSource, WriteReport,
 };
 use crate::cmd::doctor::git_add_hint;
-use crate::config::{BackendKind, Env, SopsStore};
-use crate::display::escape;
+use crate::config::{BackendKind, Env, Level, SopsStore};
+use crate::display::{escape, escape_path};
 use crate::git::Repo;
 use crate::lock::{self, RuntimeDir};
+use crate::manifest::{self, MANIFEST_FILE, MANIFEST_SIG_FILE, Manifest};
 use crate::name::{DEFAULT_UNENCRYPTED_SUFFIX, Name, NameError, RESERVED};
 use crate::paths;
+use crate::pin::{self, StorePin};
 use crate::report::{Report, Status};
 use crate::secret::SecretValue;
+use crate::tty;
 use crate::{signals, testhook};
 
 /// A per-name sops directory store (`binary` or `yaml-dir`).
 #[derive(Debug)]
 pub struct SopsDirBackend {
+    store_name: String,
     dir: PathBuf,
     location: Location,
     format: SopsFormat,
     runner: Runner,
     age_key_file: Option<PathBuf>,
+    ssh_keygen: Option<PathBuf>,
     runtime_dir: RuntimeDir,
     backup_root: Option<PathBuf>,
     lock_timeout: Duration,
@@ -92,6 +98,10 @@ impl SopsDirBackend {
         let format = store.resolved_format();
         debug_assert!(format.is_dir());
         let dir = store.file.clone();
+        let store_name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let sops_config = store
             .sops_config
             .clone()
@@ -100,11 +110,13 @@ impl SopsDirBackend {
         let age_key_file = keys.age_key_file().map(Path::to_path_buf);
         let runner = Runner::new(sops, sops_config, keys, dir.clone());
         Self {
+            store_name,
             location: Location::Dir(dir.clone()),
             dir,
             format,
             runner,
             age_key_file,
+            ssh_keygen: None,
             runtime_dir: paths::runtime_dir(env),
             backup_root: paths::backup_dir(env),
             lock_timeout,
@@ -114,8 +126,346 @@ impl SopsDirBackend {
 
     #[must_use]
     pub fn with_store_name(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.store_name);
         self.runner.keys_mut().set_label(name);
         self
+    }
+
+    #[must_use]
+    pub fn with_ssh_keygen(mut self, ssh_keygen: Option<PathBuf>) -> Self {
+        self.ssh_keygen = ssh_keygen;
+        self
+    }
+
+    /// Whether this directory store is a gated store (`yaml-dir` + `plugin`
+    /// identity, v0.2 plan 6.7).
+    #[must_use]
+    pub fn is_gated(&self) -> bool {
+        self.format == SopsFormat::YamlDir && self.runner.keys().plugin().is_some()
+    }
+
+    #[must_use]
+    pub fn store_name(&self) -> &str {
+        &self.store_name
+    }
+
+    #[must_use]
+    pub fn ssh_keygen(&self) -> Option<&Path> {
+        self.ssh_keygen.as_deref()
+    }
+
+    #[must_use]
+    pub fn plugin(&self) -> Option<&super::keys::Plugin> {
+        self.runner.keys().plugin()
+    }
+
+    /// Load and check the root-owned pin for this gated store (6.7.8).
+    /// Returns the validated [`StorePin`] and the effective [`Level`]
+    /// (`max(config.level, pin.min_level)`).
+    pub fn load_gated_pin(&self) -> Result<(StorePin, Level), BackendError> {
+        let Some(plugin) = self.runner.keys().plugin() else {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: "not a gated store (missing plugin identity)".into(),
+            });
+        };
+        let pin_set = pin::load_all(&self.store_name)?;
+        let (pin, effective) = pin_set.check_gated_store(
+            &self.store_name,
+            &self.dir,
+            plugin.plugin_dir(),
+            plugin.configured_level(),
+        )?;
+        Ok((pin.clone(), effective))
+    }
+
+    /// Check that the age recipient set in `meta` equals `pin.recipients`
+    /// exactly, has only age stanzas, and contains no plain user key or
+    /// fido2-hmac v2 recipient (6.7.2 rule 4, 6.7.8).
+    pub fn check_gated_recipients(
+        &self,
+        meta: &Map<String, Value>,
+        pin: &StorePin,
+        path: &Path,
+    ) -> Result<(), BackendError> {
+        let Some(plugin) = self.runner.keys().plugin() else {
+            return Ok(());
+        };
+        plugin.check_recipients(meta)?;
+        let Some(recips) = age_only_recipients(meta) else {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: format!(
+                    "{} has non-age recipients; gated stores require age-only recipients",
+                    escape_path(path)
+                ),
+            });
+        };
+        let actual: BTreeSet<&str> = recips.iter().map(String::as_str).collect();
+        let expected = pin.recipient_set();
+        if actual != expected {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: format!(
+                    "{} recipients differ from the root-owned pin for store '{}'",
+                    escape_path(path),
+                    self.store_name
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check that `pin.recipients` itself passes 6.7.2 rule 4 (no plain key
+    /// readable by this user, no fido2-hmac v2).
+    fn check_pin_recipients(&self, pin: &StorePin) -> Result<(), BackendError> {
+        let Some(plugin) = self.runner.keys().plugin() else {
+            return Ok(());
+        };
+        let synth_age: Vec<Value> = pin
+            .recipients
+            .iter()
+            .map(|r| serde_json::json!({ "recipient": r }))
+            .collect();
+        let mut synth = Map::new();
+        synth.insert("age".to_owned(), Value::Array(synth_age));
+        plugin.check_recipients(&synth)
+    }
+
+    /// Verify `<dir>/MANIFEST` and `<dir>/MANIFEST.sig` against the pinned
+    /// `manifest_verify_key` using `ssh-keygen -Y verify`.
+    pub fn verify_gated_manifest(
+        &self,
+        dir_fd: &OwnedFd,
+        pin: &StorePin,
+    ) -> Result<Manifest, BackendError> {
+        let ssh_keygen = self
+            .ssh_keygen
+            .as_deref()
+            .ok_or_else(|| BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: "ssh-keygen is required to verify the gated store manifest".into(),
+            })?;
+        let runtime = self.runtime_dir.as_path()?;
+        manifest::verify_manifest(
+            dir_fd,
+            &self.dir,
+            &self.store_name,
+            &pin.manifest_verify_key,
+            ssh_keygen,
+            runtime,
+        )
+    }
+
+    /// Scan every `<NAME>.yaml` file in `dir_fd`, verify name-binding and
+    /// pinned recipients, and return `(name -> (size, sha256), stray_files)`.
+    pub fn hash_all_yaml_entries(
+        &self,
+        dir_fd: &OwnedFd,
+        pin: &StorePin,
+    ) -> Result<(BTreeMap<String, (u64, String)>, Vec<String>), BackendError> {
+        let (names, stray) = self.scan_entries()?;
+        let mut out = BTreeMap::new();
+        for raw in names {
+            let name = Name::parse(&raw)?;
+            let store = self.file_store(&name)?;
+            let snap = store.read_in(dir_fd, false)?;
+            let path = self.entry_path(&name);
+            let doc = self.check_yaml_dir_doc(&name, &snap.bytes, &path)?;
+            self.check_gated_recipients(&doc.meta, pin, &path)?;
+            let digest = manifest::sha256_hex(&snap.bytes);
+            out.insert(raw, (snap.bytes.len() as u64, digest));
+        }
+        Ok((out, stray))
+    }
+
+    fn previous_manifest_counter(
+        &self,
+        dir_fd: &OwnedFd,
+        pin: &StorePin,
+        ssh_keygen: &Path,
+        runtime: &Path,
+    ) -> u64 {
+        match manifest::verify_manifest(
+            dir_fd,
+            &self.dir,
+            &self.store_name,
+            &pin.manifest_verify_key,
+            ssh_keygen,
+            runtime,
+        ) {
+            Ok(m) => m.counter,
+            Err(_) => std::fs::read(self.dir.join(MANIFEST_FILE))
+                .ok()
+                .and_then(|b| {
+                    manifest::parse(&b, &self.store_name, &self.dir.join(MANIFEST_FILE)).ok()
+                })
+                .map_or(0, |m| m.counter),
+        }
+    }
+
+    /// Rebuild and re-sign `<dir>/MANIFEST` + `<dir>/MANIFEST.sig` under the
+    /// directory manifest lock. Increments the previous verified counter by 1
+    /// (or starts at 1 if no valid manifest exists yet).
+    pub fn sign_current_manifest(
+        &self,
+        dir_fd: &OwnedFd,
+        pin: &StorePin,
+        expected_hashes: Option<&BTreeMap<String, (u64, String)>>,
+    ) -> Result<Manifest, BackendError> {
+        let ssh_keygen = self
+            .ssh_keygen
+            .as_deref()
+            .ok_or_else(|| BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: "ssh-keygen is required to sign the gated store manifest".into(),
+            })?;
+        let sign_key = self
+            .runner
+            .keys()
+            .plugin()
+            .and_then(super::keys::Plugin::manifest_sign_key)
+            .ok_or_else(|| BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: format!(
+                    "identity.manifest_sign_key is not configured for gated store '{}'; set it to sign the manifest",
+                    self.store_name
+                ),
+            })?;
+        let runtime = self.runtime_dir.as_path()?;
+        let prev_counter = self.previous_manifest_counter(dir_fd, pin, ssh_keygen, runtime);
+        let (hashes, stray) = self.hash_all_yaml_entries(dir_fd, pin)?;
+        if !stray.is_empty() {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: format!(
+                    "refusing to sign manifest: stray file(s) in store directory: {}",
+                    stray.join(", ")
+                ),
+            });
+        }
+        if let Some(expected) = expected_hashes
+            && *expected != hashes
+        {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: "store files changed while waiting for confirmation; refusing to sign"
+                    .into(),
+            });
+        }
+        let entries: BTreeMap<String, String> =
+            hashes.into_iter().map(|(k, (_, hex))| (k, hex)).collect();
+        let next = Manifest {
+            store: self.store_name.clone(),
+            counter: prev_counter.saturating_add(1),
+            entries,
+        };
+        let bytes = manifest::serialize(&next);
+        if let Ok(tty) = tty::open() {
+            let _ = tty::say(
+                &tty,
+                &format!(
+                    "secrit: touch your key to sign manifest for {} (1 of 1)\n",
+                    escape(&self.store_name)
+                ),
+            );
+        }
+        let sig = manifest::sign_manifest_bytes(
+            &bytes,
+            sign_key,
+            ssh_keygen,
+            self.runner.keys().timeout(),
+            &self.store_name,
+        )?;
+        manifest::write_manifest_and_sig(dir_fd, &self.dir, &bytes, &sig)?;
+        manifest::verify_manifest(
+            dir_fd,
+            &self.dir,
+            &self.store_name,
+            &pin.manifest_verify_key,
+            ssh_keygen,
+            runtime,
+        )
+    }
+
+    /// Enforce §6.7.2 rules 5 & 6 (refuse under agent detection or no `/dev/tty`).
+    fn check_gated_decrypt_gate(&self) -> Result<(), BackendError> {
+        if !self.is_gated() {
+            return Ok(());
+        }
+        let tty_opens = agent::tty_opens();
+        match agent::gated_decrypt(agent::detect_tty(tty_opens), tty_opens) {
+            GatedDecrypt::Allow => Ok(()),
+            GatedDecrypt::RefuseNoTty => Err(BackendError::Unsafe {
+                path: self.dir.clone(),
+                reason: "a gated store decrypt needs /dev/tty; this process has no terminal".into(),
+            }),
+            GatedDecrypt::RefuseAgent(a) => Err(BackendError::Unsafe {
+                path: self.dir.clone(),
+                reason: format!(
+                    "an agent was detected ({a}); every decrypt of a gated store is refused with no typed-name path"
+                ),
+            }),
+        }
+    }
+
+    /// Verify the root pin, stray-file absence, and signed manifest before
+    /// reading any secret file on a gated store.
+    fn preflight_gated_read(
+        &self,
+        dir_fd: &OwnedFd,
+    ) -> Result<Option<(StorePin, Level, Manifest)>, BackendError> {
+        if !self.is_gated() {
+            return Ok(None);
+        }
+        let (pin, effective) = self.load_gated_pin()?;
+        self.check_pin_recipients(&pin)?;
+        let (_, stray) = self.scan_entries()?;
+        if !stray.is_empty() {
+            return Err(BackendError::PinMismatch {
+                store: self.store_name.clone(),
+                reason: format!(
+                    "refusing gated read: stray file(s) in store directory: {}",
+                    stray.join(", ")
+                ),
+            });
+        }
+        let manifest = self.verify_gated_manifest(dir_fd, &pin)?;
+        Ok(Some((pin, effective, manifest)))
+    }
+
+    /// Print the touch count before a multi-name read on a gated store (6.7.6).
+    fn announce_gated_touches(&self, count: usize) {
+        if !self.is_gated() || count <= 1 {
+            return;
+        }
+        let line = format!(
+            "{count} names in {}: {count} touches\n",
+            escape(&self.store_name)
+        );
+        if let Ok(tty) = tty::open() {
+            let _ = tty::say(&tty, &line);
+        } else {
+            eprint!("{line}");
+        }
+    }
+
+    /// Enforce that a gated backup directory never lands inside the store
+    /// directory (v0.2 plan 6.1.6, S8b).
+    fn check_backup_outside_store(&self, store: &FileStore) -> Result<(), BackendError> {
+        if !self.is_gated() {
+            return Ok(());
+        }
+        let Some(bdir) = store.backup_dir() else {
+            return Err(BackendError::NoBackupDir);
+        };
+        if bdir.starts_with(&self.dir) {
+            return Err(BackendError::Unsafe {
+                path: bdir.to_path_buf(),
+                reason: "gated store backups must live outside the store directory".into(),
+            });
+        }
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {
@@ -267,6 +617,11 @@ impl SopsDirBackend {
             };
             // Skip secrit temp files from stray detection (temp check handles them).
             if fname.starts_with('.') && fname.contains(".secrit-") {
+                continue;
+            }
+            // For gated yaml-dir stores, MANIFEST and MANIFEST.sig are
+            // expected alongside `<NAME>.yaml`.
+            if self.is_gated() && (fname == MANIFEST_FILE || fname == MANIFEST_SIG_FILE) {
                 continue;
             }
             let is_reg = entry.file_type() == FileType::RegularFile
@@ -431,26 +786,18 @@ impl SopsDirBackend {
         name: &Name,
         existing_meta: Option<&Map<String, Value>>,
     ) -> Result<Vec<String>, BackendError> {
-        // Gated / plugin identity store: never read `.sops.yaml` (plan 6.1.6).
-        if let Some(plugin) = self.runner.keys().plugin() {
-            if let Some(meta) = existing_meta {
-                plugin.check_recipients(meta)?;
-                return age_only_recipients(meta).ok_or_else(|| BackendError::Unsafe {
-                    path: self.entry_path(name),
-                    reason: "existing yaml-dir file does not use age-only recipients".into(),
-                });
+        // Gated / plugin identity store: take recipients strictly from the
+        // root-owned pin, never from `.sops.yaml` (plan 6.1.6, 6.7.8).
+        if self.is_gated() {
+            let (pin, effective) = self.load_gated_pin()?;
+            self.check_pin_recipients(&pin)?;
+            if let Some(plugin) = self.runner.keys().plugin() {
+                plugin.check_level_at(effective)?;
             }
-            let r = plugin.stub_recipient()?.ok_or_else(|| BackendError::Unsafe {
-                path: plugin.stub_path().to_path_buf(),
-                reason: "plugin stub has no '# Recipient:' comment; cannot determine recipients for a new yaml-dir entry".into(),
-            })?;
-            let mut synth = Map::new();
-            synth.insert(
-                "age".to_owned(),
-                Value::Array(vec![serde_json::json!({ "recipient": r })]),
-            );
-            plugin.check_recipients(&synth)?;
-            return Ok(vec![r]);
+            if let Some(meta) = existing_meta {
+                self.check_gated_recipients(meta, &pin, &self.entry_path(name))?;
+            }
+            return Ok(pin.recipients);
         }
 
         if let Some(meta) = existing_meta {
@@ -772,6 +1119,7 @@ impl SopsDirBackend {
         if signals::pending() {
             return Err(BackendError::Interrupted);
         }
+        self.check_backup_outside_store(store)?;
         let backup = store.backup(&snap.bytes)?;
         if let Err(e) = renameat(dir_fd, &tmp.name, dir_fd, base) {
             backup.discard();
@@ -798,7 +1146,12 @@ impl SopsDirBackend {
         let runtime = self.runtime_dir.as_path()?;
         let dir_fd = self.open_store_dir()?;
         let dst = fstat(&dir_fd).map_err(|e| io_err("stat the store directory", &self.dir, e))?;
-        let lock_path = lock::lock_path(runtime, dst.st_dev, dst.st_ino, &base);
+        let lock_key = if self.is_gated() {
+            OsString::from(MANIFEST_FILE)
+        } else {
+            base.clone()
+        };
+        let lock_path = lock::lock_path(runtime, dst.st_dev, dst.st_ino, &lock_key);
         signals::defer().map_err(|e| BackendError::Io {
             step: "install signal handlers",
             path: file.clone(),
@@ -810,20 +1163,32 @@ impl SopsDirBackend {
 
         // Re-check directory under the lock.
         check_dir_fd(&dir_fd, &self.dir)?;
+        let gated_pin = if self.is_gated() {
+            let (pin, effective) = self.load_gated_pin()?;
+            self.check_pin_recipients(&pin)?;
+            if let Some(plugin) = self.runner.keys().plugin() {
+                plugin.check_level_at(effective)?;
+            }
+            Some(pin)
+        } else {
+            None
+        };
 
-        match store.read_in(&dir_fd, true) {
+        let report = match store.read_in(&dir_fd, true) {
             Ok(_) => {
                 if mode == PutMode::CreateOnly {
                     return Err(self.exists_error(name));
                 }
+                let mut done = None;
                 for _ in 0..=MAX_RETRIES {
                     if let Some(report) =
                         self.replace_attempt(&dir_fd, &store, &file, &base, name, value, runtime)?
                     {
-                        return Ok(report);
+                        done = Some(report);
+                        break;
                     }
                 }
-                Err(BackendError::Changed(file))
+                done.ok_or_else(|| BackendError::Changed(file))?
             }
             Err(BackendError::NoStoreFile(_)) => {
                 // Create path: build bytes and materialize with NOREPLACE.
@@ -839,10 +1204,15 @@ impl SopsDirBackend {
                     &final_bytes,
                     &store,
                 )?;
-                Ok(WriteReport::default())
+                WriteReport::default()
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+
+        if let Some(pin) = gated_pin {
+            self.sign_current_manifest(&dir_fd, &pin, None)?;
         }
+        Ok(report)
     }
 
     /// One remove attempt under the lock, re-verifying the on-disk snapshot
@@ -872,6 +1242,7 @@ impl SopsDirBackend {
         if !current.same_as(&snap) {
             return Ok(None);
         }
+        self.check_backup_outside_store(store)?;
         let backup = store.backup(&snap.bytes)?;
         if signals::pending() {
             backup.discard();
@@ -896,7 +1267,12 @@ impl SopsDirBackend {
         let runtime = self.runtime_dir.as_path()?;
         let dir_fd = self.open_store_dir()?;
         let st = fstat(&dir_fd).map_err(|e| io_err("stat the store directory", &self.dir, e))?;
-        let lock_path = lock::lock_path(runtime, st.st_dev, st.st_ino, &base);
+        let lock_key = if self.is_gated() {
+            OsString::from(MANIFEST_FILE)
+        } else {
+            base.clone()
+        };
+        let lock_path = lock::lock_path(runtime, st.st_dev, st.st_ino, &lock_key);
         signals::defer().map_err(|e| BackendError::Io {
             step: "install signal handlers",
             path: file.clone(),
@@ -906,12 +1282,29 @@ impl SopsDirBackend {
         let _lock = lock::acquire_in(&self.runtime_dir, &lock_path, self.lock_timeout)?;
         testhook::hook("after-lock");
 
+        let gated_pin = if self.is_gated() {
+            let (pin, effective) = self.load_gated_pin()?;
+            self.check_pin_recipients(&pin)?;
+            if let Some(plugin) = self.runner.keys().plugin() {
+                plugin.check_level_at(effective)?;
+            }
+            Some(pin)
+        } else {
+            None
+        };
+
+        let mut done = None;
         for _ in 0..=MAX_RETRIES {
             if let Some(report) = self.remove_attempt(&dir_fd, &store, &file, &base, name)? {
-                return Ok(report);
+                done = Some(report);
+                break;
             }
         }
-        Err(BackendError::Changed(file))
+        let report = done.ok_or_else(|| BackendError::Changed(file))?;
+        if let Some(pin) = gated_pin {
+            self.sign_current_manifest(&dir_fd, &pin, None)?;
+        }
+        Ok(report)
     }
 }
 
@@ -925,6 +1318,7 @@ impl Backend for SopsDirBackend {
             nested_names: false,
             backups: true,
             binary_values: self.format == SopsFormat::Binary,
+            gated: self.is_gated(),
         }
     }
 
@@ -933,11 +1327,17 @@ impl Backend for SopsDirBackend {
     }
 
     fn list(&self) -> Result<Vec<String>, BackendError> {
+        if self.is_gated() {
+            let _ = self.load_gated_pin()?;
+        }
         let (names, _) = self.scan_entries()?;
         Ok(names)
     }
 
     fn exists(&self, name: &Name) -> Result<bool, BackendError> {
+        if self.is_gated() {
+            let _ = self.load_gated_pin()?;
+        }
         let dir_fd = self.open_store_dir()?;
         self.entry_exists(&dir_fd, name)
     }
@@ -987,8 +1387,12 @@ impl Backend for SopsDirBackend {
                 } else {
                     None
                 };
-                // Verify we can resolve explicit recipients before reading input.
-                let _ = self.resolve_yaml_dir_recipients(name, existing_meta.as_ref())?;
+                // Verify we can resolve explicit recipients (and the root pin
+                // if gated) before reading input.
+                let recips = self.resolve_yaml_dir_recipients(name, existing_meta.as_ref())?;
+                if self.is_gated() && existing_meta.is_none() {
+                    self.pending_create_recipients.replace(Some(recips));
+                }
             }
             _ => unreachable!(),
         }
@@ -1001,6 +1405,16 @@ impl Backend for SopsDirBackend {
 
     fn check_remove(&self, name: &Name) -> Result<(), BackendError> {
         let dir_fd = self.open_store_dir()?;
+        let gated_pin = if self.is_gated() {
+            let (pin, effective) = self.load_gated_pin()?;
+            self.check_pin_recipients(&pin)?;
+            if let Some(plugin) = self.runner.keys().plugin() {
+                plugin.check_level_at(effective)?;
+            }
+            Some(pin)
+        } else {
+            None
+        };
         let snap = self
             .file_store(name)?
             .read_in(&dir_fd, true)
@@ -1009,13 +1423,21 @@ impl Backend for SopsDirBackend {
                 e => e,
             })?;
         if self.format == SopsFormat::YamlDir {
-            self.check_yaml_dir_doc(name, &snap.bytes, &self.entry_path(name))?;
+            let path = self.entry_path(name);
+            let doc = self.check_yaml_dir_doc(name, &snap.bytes, &path)?;
+            if let Some(pin) = &gated_pin {
+                self.check_gated_recipients(&doc.meta, pin, &path)?;
+            }
         }
         Ok(())
     }
 
     fn get_many(&self, names: &[Name]) -> Result<Vec<(Name, SecretValue)>, BackendError> {
+        // Check agent/tty gate before opening store directory so refusals
+        // never leak directory existence or touch the token (6.7.2 rules 5-6).
+        self.check_gated_decrypt_gate()?;
         let dir_fd = self.open_store_dir()?;
+        let gated_state = self.preflight_gated_read(&dir_fd)?;
         // Read and validate every requested file BEFORE running sops (T67).
         let mut snapshots = Vec::with_capacity(names.len());
         for n in names {
@@ -1030,9 +1452,17 @@ impl Backend for SopsDirBackend {
                 SopsFormat::YamlDir => self.check_yaml_dir_doc(n, &snap.bytes, &path)?,
                 _ => unreachable!(),
             };
+            if let Some((pin, effective, manifest)) = &gated_state {
+                self.check_gated_recipients(&doc.meta, pin, &path)?;
+                manifest::check_covered(manifest, n, &snap.bytes, &self.store_name)?;
+                if let Some(plugin) = self.runner.keys().plugin() {
+                    plugin.check_level_at(*effective)?;
+                }
+            }
             self.runner.keys().preflight(&doc.meta)?;
             snapshots.push((n, snap));
         }
+        self.announce_gated_touches(names.len());
         self.runner.keys().plan(names.len());
         snapshots
             .into_iter()
@@ -1211,6 +1641,13 @@ fn dir_doctor_rows(r: &mut Report, backend: &SopsDirBackend, ctx: &DoctorCtx<'_>
     // Stale temp files in the store directory.
     dir_temp_files_check(r, &name("temp files"), backend.dir());
 
+    // Gated store checks: pin, recipients (plain key = fail), plugin,
+    // manifest (uncovered / modified / stray files), .sops.yaml plain-key
+    // warning, level, file domain, and host boundary conditions (6.7.1, 6.7.8).
+    if backend.is_gated() {
+        gated_doctor_rows(r, &name, backend, ctx);
+    }
+
     // Git checks.
     if let Ok(Some(repo)) = Repo::open(backend.dir(), ctx.env) {
         let root = repo.root.display();
@@ -1318,6 +1755,280 @@ fn dir_temp_files_check(r: &mut Report, check: &str, dir: &Path) {
     }
     if stale.is_empty() && fresh.is_empty() {
         r.add(check, Status::Ok, "none");
+    }
+}
+
+/// Gated-store `doctor` rows (v0.2 plan 6.7.1, 6.7.7, 6.7.8, 6.7.9, S8b).
+/// Read-only and decrypts nothing (touch count = 0).
+fn gated_doctor_rows(
+    r: &mut Report,
+    name: &dyn Fn(&str) -> String,
+    backend: &SopsDirBackend,
+    ctx: &DoctorCtx<'_>,
+) {
+    let pin_res = backend.load_gated_pin();
+    let pin = match &pin_res {
+        Ok((pin, effective)) => {
+            r.add(
+                name("pin"),
+                Status::Ok,
+                format!(
+                    "{} ({} recipients, min_level {}, effective level {})",
+                    pin.dir.display(),
+                    pin.recipients.len(),
+                    pin.min_level.as_str(),
+                    effective.as_str()
+                ),
+            );
+            Some((pin.clone(), *effective))
+        }
+        Err(e) => {
+            r.add(name("pin"), Status::Fail, e.to_string());
+            None
+        }
+    };
+
+    if let Some((pin, effective)) = &pin {
+        gated_doctor_recipients_and_level(r, name, backend, pin, *effective);
+        gated_doctor_manifest(r, name, backend, pin);
+    }
+
+    // Warn if a `.sops.yaml` rule covering this gated store directory lists
+    // a plain user key, because a later `sops updatekeys` would add it back
+    // (6.7.9 rule 7).
+    gated_doctor_sops_yaml(r, name, backend, ctx);
+
+    // File domain: your uid owns the store directory, so same-uid agents can
+    // reach the directory until the uid split lands (6.7.1).
+    let uid = rustix::process::getuid().as_raw();
+    r.add(
+        name("file domain"),
+        Status::Info,
+        format!(
+            "uid {uid} owns {}; same-uid agent gates are accident gates until the uid split (see README 'What secrit does not protect against')",
+            backend.dir().display()
+        ),
+    );
+
+    // Card hardening reminder (6.7.9): management key not PIN-protected and
+    // PUK distinct from PIN.
+    r.add(
+        name("card hardening"),
+        Status::Info,
+        "ensure the YubiKey management key is not PIN-protected and the PUK differs from the PIN (ykman piv access change-management-key / change-puk)",
+    );
+
+    // Backup directory check: must live outside the gated store directory.
+    match &backend.backup_root {
+        Some(b) if b.starts_with(backend.dir()) => r.add(
+            name("backups"),
+            Status::Fail,
+            format!(
+                "backup root {} lies inside the gated store directory {}",
+                b.display(),
+                backend.dir().display()
+            ),
+        ),
+        Some(b) => r.add(
+            name("backups"),
+            Status::Ok,
+            format!("outside store directory ({})", b.display()),
+        ),
+        None => r.add(
+            name("backups"),
+            Status::Warn,
+            "neither XDG_STATE_HOME nor HOME is absolute; writes that need a backup fail",
+        ),
+    }
+}
+
+fn gated_doctor_recipients_and_level(
+    r: &mut Report,
+    name: &dyn Fn(&str) -> String,
+    backend: &SopsDirBackend,
+    pin: &StorePin,
+    effective: Level,
+) {
+    if let Err(e) = backend.check_pin_recipients(pin) {
+        r.add(name("recipients"), Status::Fail, e.to_string());
+    } else if pin.recipients.len() < 2 {
+        r.add(
+            name("recipients"),
+            Status::Warn,
+            format!(
+                "{} pinned recipient(s); a gated store should include a backup recipient (6.7.2 rule 8)",
+                pin.recipients.len()
+            ),
+        );
+    } else {
+        r.add(
+            name("recipients"),
+            Status::Ok,
+            format!(
+                "{} pinned age recipients (no plain user key)",
+                pin.recipients.len()
+            ),
+        );
+    }
+
+    r.add(
+        name("plugin"),
+        Status::Ok,
+        format!("pinned at {}", pin.plugin.display()),
+    );
+
+    if let Some(plugin) = backend.plugin() {
+        match plugin.check_level_at(effective) {
+            Ok(()) => r.add(
+                name("level"),
+                Status::Ok,
+                format!(
+                    "effective level '{}' (min_level '{}')",
+                    effective.as_str(),
+                    pin.min_level.as_str()
+                ),
+            ),
+            Err(e) => r.add(name("level"), Status::Fail, e.to_string()),
+        }
+    }
+}
+
+fn gated_doctor_manifest(
+    r: &mut Report,
+    name: &dyn Fn(&str) -> String,
+    backend: &SopsDirBackend,
+    pin: &StorePin,
+) {
+    let dir_fd = match backend.open_store_dir() {
+        Ok(fd) => fd,
+        Err(e) => {
+            r.add(name("manifest"), Status::Fail, e.to_string());
+            return;
+        }
+    };
+    let manifest = match backend.verify_gated_manifest(&dir_fd, pin) {
+        Ok(m) => m,
+        Err(e) => {
+            r.add(name("manifest"), Status::Fail, e.to_string());
+            return;
+        }
+    };
+    match backend.hash_all_yaml_entries(&dir_fd, pin) {
+        Ok((hashes, stray)) => {
+            let diff = manifest::diff_entries(&hashes, Some(&manifest));
+            if !stray.is_empty() {
+                r.add(
+                    name("manifest"),
+                    Status::Fail,
+                    format!(
+                        "stray file(s) in gated store directory: {}",
+                        stray.join(", ")
+                    ),
+                );
+            } else if diff.is_empty() {
+                r.add(
+                    name("manifest"),
+                    Status::Ok,
+                    format!(
+                        "verified (counter {}, {} entries)",
+                        manifest.counter,
+                        manifest.entries.len()
+                    ),
+                );
+            } else {
+                let mut parts = Vec::new();
+                if !diff.added.is_empty() {
+                    let list: Vec<&str> = diff.added.iter().map(|e| e.name.as_str()).collect();
+                    parts.push(format!("uncovered: {}", list.join(", ")));
+                }
+                if !diff.changed.is_empty() {
+                    let list: Vec<&str> = diff.changed.iter().map(|e| e.name.as_str()).collect();
+                    parts.push(format!("modified: {}", list.join(", ")));
+                }
+                if !diff.removed.is_empty() {
+                    parts.push(format!("missing: {}", diff.removed.join(", ")));
+                }
+                r.add(
+                    name("manifest"),
+                    Status::Fail,
+                    format!(
+                        "counter {} out of sync ({}); run 'secrit sign --store {}'",
+                        manifest.counter,
+                        parts.join("; "),
+                        backend.store_name()
+                    ),
+                );
+            }
+        }
+        Err(e) => r.add(name("manifest"), Status::Fail, e.to_string()),
+    }
+}
+
+fn gated_doctor_sops_yaml(
+    r: &mut Report,
+    name: &dyn Fn(&str) -> String,
+    backend: &SopsDirBackend,
+    ctx: &DoctorCtx<'_>,
+) {
+    let Some(cfg) = backend.sops_config() else {
+        r.add(
+            name(".sops.yaml"),
+            Status::Ok,
+            "none found (gated writes use pinned recipients directly)",
+        );
+        return;
+    };
+    if let Err(e) = backend.check_sops_config() {
+        r.add(name(".sops.yaml"), Status::Fail, e.to_string());
+        return;
+    }
+    if !ctx.tool_found {
+        r.add(
+            name(".sops.yaml"),
+            Status::Info,
+            format!("{} (not checked: no sops)", cfg.display()),
+        );
+        return;
+    }
+    let sample = backend.dir().join("secrit-probe.yaml");
+    match backend.try_probe_rule_meta(
+        &sample,
+        &Name::parse("secrit-probe").unwrap_or_else(|_| unreachable!()),
+    ) {
+        Ok(Some(meta)) => {
+            if let Some(plugin) = backend.plugin()
+                && plugin.check_recipients(&meta).is_err()
+            {
+                r.add(
+                    name(".sops.yaml"),
+                    Status::Warn,
+                    format!(
+                        "{} has a creation rule for {} that lists a plain key or non-age recipient; a later 'sops updatekeys' would add it back",
+                        cfg.display(),
+                        backend.dir().display()
+                    ),
+                );
+                return;
+            }
+            r.add(
+                name(".sops.yaml"),
+                Status::Ok,
+                format!("{} (no plain key in matching rule)", cfg.display()),
+            );
+        }
+        Ok(None) => r.add(
+            name(".sops.yaml"),
+            Status::Ok,
+            format!(
+                "{} (no rule for gated store; writes use pinned recipients)",
+                cfg.display()
+            ),
+        ),
+        Err(e) => r.add(
+            name(".sops.yaml"),
+            Status::Warn,
+            format!("{}: {e}", cfg.display()),
+        ),
     }
 }
 

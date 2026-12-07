@@ -134,6 +134,9 @@ struct RawIdentity {
     plugin_dir: Option<String>,
     level: Option<Level>,
     touch_timeout_secs: Option<u64>,
+    /// Optional SSH private key file (or `sk-ssh-ed25519` handle) used to
+    /// sign `<dir>/MANIFEST` for a gated store (v0.2 plan 6.7.7).
+    manifest_sign_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,6 +152,7 @@ struct RawTools {
     sops: Option<String>,
     age_keygen: Option<String>,
     gpg: Option<String>,
+    ssh_keygen: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,6 +374,14 @@ impl SopsStore {
         }
     }
 
+    /// Whether this store is a gated store (`format = "yaml-dir"` with a
+    /// `plugin` identity, v0.2 plan 6.7).
+    #[must_use]
+    pub fn is_gated(&self) -> bool {
+        self.resolved_format() == SopsFormat::YamlDir
+            && matches!(self.keys.identity, Some(Identity::Plugin { .. }))
+    }
+
     /// The directory of the store: `file` itself for a directory store,
     /// else `file.parent()`.
     #[must_use]
@@ -430,6 +442,9 @@ pub enum Identity {
         dir: PathBuf,
         level: Option<Level>,
         touch_timeout_secs: u64,
+        /// Optional SSH private key file used to sign `<dir>/MANIFEST` on a
+        /// gated `yaml-dir` store (v0.2 plan 6.7.7).
+        manifest_sign_key: Option<PathBuf>,
     },
 }
 
@@ -467,6 +482,7 @@ pub struct ToolsConfig {
     pub sops: ToolSetting,
     pub age_keygen: ToolSetting,
     pub gpg: ToolSetting,
+    pub ssh_keygen: ToolSetting,
 }
 
 impl Default for ToolsConfig {
@@ -475,6 +491,7 @@ impl Default for ToolsConfig {
             sops: ToolSetting::Auto,
             age_keygen: ToolSetting::Auto,
             gpg: ToolSetting::Auto,
+            ssh_keygen: ToolSetting::Auto,
         }
     }
 }
@@ -597,6 +614,11 @@ impl Config {
                     "tools.age_keygen",
                 )?,
                 gpg: tool_setting(raw.tools.gpg.as_deref(), home, "tools.gpg")?,
+                ssh_keygen: tool_setting(
+                    raw.tools.ssh_keygen.as_deref(),
+                    home,
+                    "tools.ssh_keygen",
+                )?,
             },
             lock_timeout: Duration::from_secs(raw.lock.timeout_secs),
         })
@@ -685,6 +707,7 @@ fn parse_keys(
             id.touch_timeout_secs.is_some(),
             plugin,
         ),
+        ("manifest_sign_key", id.manifest_sign_key.is_some(), plugin),
     ] {
         if set && !allowed {
             return Err(bad(ik(k), "this identity kind does not take it"));
@@ -707,6 +730,11 @@ fn parse_keys(
                     "a plugin identity names its directory as identity.plugin_dir",
                 ));
             }
+            let manifest_sign_key = id
+                .manifest_sign_key
+                .as_ref()
+                .map(|v| expand(v, home, &ik("manifest_sign_key")))
+                .transpose()?;
             Identity::Plugin {
                 stub: need(&id.stub, "stub")?,
                 dir: need(&id.plugin_dir, "plugin_dir")?,
@@ -715,6 +743,7 @@ fn parse_keys(
                     Some(0) => return Err(bad(ik("touch_timeout_secs"), "must be at least 1")),
                     v => v.unwrap_or(DEFAULT_TOUCH_TIMEOUT_SECS),
                 },
+                manifest_sign_key,
             }
         }
     });

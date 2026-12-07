@@ -38,19 +38,21 @@
           sopsBin = "${pkgs.sops}/bin/sops";
           ageKeygenBin = "${pkgs.age}/bin/age-keygen";
           gpgBin = "${pkgs.gnupg}/bin/gpg";
+          sshKeygenBin = "${pkgs.openssh}/bin/ssh-keygen";
           commonArgs = {
             inherit src;
             strictDeps = true;
           };
           # Baked into the binary with option_env! (PLAN 10.2): installing
-          # secrit through Nix installs the exact sops, age-keygen and gpg it
-          # runs.
+          # secrit through Nix installs the exact sops, age-keygen, gpg and
+          # ssh-keygen it runs.
           # Kept out of buildDepsOnly, so a sops or age bump does not rebuild
           # the dependencies (NIX-2).
           bakedEnv = {
             SECRIT_SOPS_BIN = sopsBin;
             SECRIT_AGE_KEYGEN_BIN = ageKeygenBin;
             SECRIT_GPG_BIN = gpgBin;
+            SECRIT_SSH_KEYGEN_BIN = sshKeygenBin;
           };
           # The age-plugin-unencrypted example of rage: a stand-in for a
           # hardware plugin in the plugin identity tests (v0.2 plan S8). It
@@ -167,6 +169,9 @@
           imports = [ ./nix/hm-module.nix ];
           programs.secrit.package = lib.mkDefault (parts pkgs).secrit;
         };
+
+      # The NixOS module for root-owned gated-store pins (v0.2 plan 6.7.8, S8b).
+      nixosModule = import ./nix/nixos-module.nix;
     in
     {
       packages = forAllSystems (
@@ -194,6 +199,7 @@
       };
 
       homeManagerModules.default = hmModule;
+      nixosModules.default = nixosModule;
 
       checks = forLinuxSystems (
         pkgs:
@@ -249,6 +255,47 @@
           };
           hmPackage = builtins.head hmEval.config.home.packages;
           hmConfig = hmEval.config.xdg.configFile."secrit/config.toml".source;
+          # Evaluate nixosModules.default with a minimal stub for
+          # environment.etc so the check needs no full NixOS system build.
+          nixosEval = pkgs.lib.evalModules {
+            modules = [
+              nixosModule
+              (
+                { lib, ... }:
+                {
+                  options.environment.etc = lib.mkOption {
+                    type = lib.types.attrsOf (
+                      lib.types.submodule {
+                        options.source = lib.mkOption { type = lib.types.path; };
+                        options.mode = lib.mkOption {
+                          type = lib.types.str;
+                          default = "symlink";
+                        };
+                      }
+                    );
+                    default = { };
+                  };
+                  config = {
+                    _module.args.pkgs = pkgs;
+                    programs.secrit.pins.vault = {
+                      dir = "/etc/nixos/secrets/vault";
+                      recipients = [
+                        "age1yubikey1exampletoken"
+                        "age1examplehost"
+                        "age1examplebackup"
+                      ];
+                      plugin = "/run/current-system/sw/bin/age-plugin-yubikey";
+                      min_level = "touch";
+                      attestation_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+                      manifest_verify_key = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t";
+                    };
+                  };
+                }
+              )
+            ];
+          };
+          nixosPinFile = nixosEval.config.environment.etc."secrit/pins/vault.toml".source;
+          nixosPinMode = nixosEval.config.environment.etc."secrit/pins/vault.toml".mode;
         in
         {
           package = p.secrit;
@@ -307,6 +354,19 @@
             cat $HOME/log
             test "$rc" = 1
             grep -q 'create it first' $HOME/log
+            touch $out
+          '';
+
+          # S8b: nixosModules.default renders /etc/secrit/pins/<store>.toml
+          # with mode 0444 and every required pin key.
+          nixos-module = pkgs.runCommand "secrit-nixos-module-check" { } ''
+            cat ${nixosPinFile}
+            test "${nixosPinMode}" = "0444"
+            grep -q '^dir = "/etc/nixos/secrets/vault"$' ${nixosPinFile}
+            grep -q '^min_level = "touch"$' ${nixosPinFile}
+            grep -q '^plugin = "/run/current-system/sw/bin/age-plugin-yubikey"$' ${nixosPinFile}
+            grep -q '^manifest_verify_key = ' ${nixosPinFile}
+            grep -q 'age1yubikey1exampletoken' ${nixosPinFile}
             touch $out
           '';
         }

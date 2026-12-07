@@ -221,6 +221,154 @@ pub fn check_executable(path: &Path) -> Result<PathBuf, TrustError> {
     Ok(target)
 }
 
+/// Check `path` as a root-owned pin file (v0.2 plan 6.7.8):
+///
+/// - Every directory traversed and every symlink hop followed (including a
+///   `/nix/store` target written by `NixOS` `environment.etc`) must be owned
+///   by root (uid 0, or `overflow_uid()` inside a Nix build sandbox) and
+///   not writable by group or others (`mode & 0o022 == 0`).
+/// - Under the `test-hooks` feature ONLY, when `SECRIT_TEST_ALLOW_USER_PIN=1`
+///   is set, files and directories owned by the current uid are also
+///   accepted so unprivileged tests can test both a real user-owned pin
+///   refusal and a valid pin. Release and Nix builds never compile that
+///   seam in.
+/// - Symlinks (such as `NixOS` `/etc/secrit/pins.toml` -> `/nix/store/...`)
+///   are allowed only when every hop is root-owned and every traversed
+///   directory is root-owned and non-group/world writable.
+pub fn check_root_file(path: &Path) -> Result<PathBuf, TrustError> {
+    check_root_file_impl(path, crate::testhook::allow_user_pin())
+}
+
+fn root_owner_ok(target: &Path, meta: &Metadata, allow_user: bool) -> bool {
+    let uid = meta.uid();
+    if uid == 0 || in_nix_store(target, meta) {
+        return true;
+    }
+    allow_user && uid == rustix::process::getuid().as_raw()
+}
+
+fn check_root_dir_meta(dir: &Path, meta: &Metadata, allow_user: bool) -> Result<(), TrustError> {
+    let overflow = overflow_uid();
+    if nix_sandbox_ancestor_ok(dir, meta.uid(), meta.mode(), overflow) {
+        return Ok(());
+    }
+    if !root_owner_ok(dir, meta, allow_user) {
+        return Err(TrustError::Unsafe("its directory is not owned by root"));
+    }
+    if meta.mode() & 0o022 != 0 && !(allow_user && meta.mode() & STICKY != 0) {
+        return Err(TrustError::Unsafe(
+            "its directory is writable by group or others",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_root_path(path: &Path, allow_user: bool) -> Result<(PathBuf, Metadata), TrustError> {
+    if !path.is_absolute() {
+        return Err(TrustError::Unsafe("pin path must be absolute"));
+    }
+    let mut initial = Vec::new();
+    push_components(path, &mut initial)?;
+    let mut pending: VecDeque<Step> = initial.into();
+
+    let mut current = PathBuf::from("/");
+    let mut current_meta = std::fs::symlink_metadata(&current)?;
+    check_root_dir_meta(&current, &current_meta, allow_user)?;
+    let mut hops: usize = 0;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            Step::Root => {
+                current = PathBuf::from("/");
+                current_meta = std::fs::symlink_metadata(&current)?;
+                check_root_dir_meta(&current, &current_meta, allow_user)?;
+            }
+            Step::Parent => {
+                current.pop();
+                current_meta = std::fs::symlink_metadata(&current)?;
+                check_root_dir_meta(&current, &current_meta, allow_user)?;
+            }
+            Step::Normal(part) => {
+                let next = current.join(&part);
+                let meta = std::fs::symlink_metadata(&next)?;
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(TrustError::Unsafe("too many levels of symbolic links"));
+                    }
+                    if !root_owner_ok(&next, &meta, allow_user) {
+                        return Err(TrustError::Unsafe("a symlink is not owned by root"));
+                    }
+                    let target = std::fs::read_link(&next)?;
+                    let mut expanded = Vec::new();
+                    push_components(&target, &mut expanded)?;
+                    for s in expanded.into_iter().rev() {
+                        pending.push_front(s);
+                    }
+                } else if ft.is_dir() {
+                    if !pending.is_empty() {
+                        check_root_dir_meta(&next, &meta, allow_user)?;
+                    }
+                    current = next;
+                    current_meta = meta;
+                } else if pending.is_empty() {
+                    current = next;
+                    current_meta = meta;
+                } else {
+                    let _ = std::fs::symlink_metadata(next.join("x"))?;
+                    return Err(TrustError::Unsafe("not a directory"));
+                }
+            }
+        }
+    }
+    Ok((current, current_meta))
+}
+
+fn check_root_file_impl(path: &Path, allow_user: bool) -> Result<PathBuf, TrustError> {
+    let (current, current_meta) = resolve_root_path(path, allow_user)?;
+    if !current_meta.is_file() {
+        return Err(TrustError::Unsafe("not a regular file"));
+    }
+    if !root_owner_ok(&current, &current_meta, allow_user) {
+        return Err(TrustError::Unsafe("not owned by root"));
+    }
+    if current_meta.mode() & 0o022 != 0 {
+        return Err(TrustError::Unsafe("writable by group or others"));
+    }
+    if current.parent().is_none() {
+        return Err(TrustError::Unsafe("it has no parent directory"));
+    }
+    Ok(current)
+}
+
+/// Check a root-owned pin directory (e.g. `/etc/secrit/pins`) using the same
+/// ownership and mode rules as [`check_root_file`].
+pub fn check_root_dir(path: &Path) -> Result<PathBuf, TrustError> {
+    check_root_dir_impl(path, crate::testhook::allow_user_pin())
+}
+
+fn check_root_dir_impl(path: &Path, allow_user: bool) -> Result<PathBuf, TrustError> {
+    if !path.is_absolute() {
+        return Err(TrustError::Unsafe("pin directory path must be absolute"));
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_symlink() {
+        return Err(TrustError::Unsafe("pin directory is a symlink"));
+    }
+    let (current, current_meta) = resolve_root_path(path, allow_user)?;
+    if !current_meta.is_dir() {
+        return Err(TrustError::Unsafe("not a directory"));
+    }
+    if !root_owner_ok(&current, &current_meta, allow_user) {
+        return Err(TrustError::Unsafe("not owned by root"));
+    }
+    if current_meta.mode() & 0o022 != 0 {
+        return Err(TrustError::Unsafe("writable by group or others"));
+    }
+    Ok(current)
+}
+
 /// The rule of [`check_file`] for a directory that secrit searches, such
 /// as `age_plugin_dir` (v0.2 plan 6.2). The directory itself must not be
 /// writable by group or others, sticky or not: anyone who can add a file
@@ -451,5 +599,41 @@ mod tests {
             check_file(&hop_a).unwrap(),
             std::fs::canonicalize(&target).unwrap()
         );
+    }
+
+    #[test]
+    fn root_file_refuses_user_owned_file_when_allow_user_is_false() {
+        let d = tempfile::tempdir().unwrap();
+        chmod(d.path(), 0o755);
+        let f = d.path().join("pins.toml");
+        std::fs::write(&f, "").unwrap();
+        chmod(&f, 0o644);
+        // When running unprivileged (not uid 0), a user-owned pin is refused.
+        if rustix::process::getuid().as_raw() != 0 {
+            assert!(matches!(
+                check_root_file_impl(&f, false),
+                Err(TrustError::Unsafe(_))
+            ));
+        }
+        // With allow_user = true, a private user-owned pin passes, but group-writable fails.
+        assert!(check_root_file_impl(&f, true).is_ok());
+        chmod(&f, 0o664);
+        assert!(matches!(
+            check_root_file_impl(&f, true),
+            Err(TrustError::Unsafe("writable by group or others"))
+        ));
+        chmod(&f, 0o644);
+        chmod(d.path(), 0o775);
+        assert!(matches!(
+            check_root_file_impl(&f, true),
+            Err(TrustError::Unsafe(
+                "its directory is writable by group or others"
+            ))
+        ));
+        chmod(d.path(), 0o755);
+        assert!(matches!(
+            check_root_file_impl(Path::new("relative/pins.toml"), true),
+            Err(TrustError::Unsafe("pin path must be absolute"))
+        ));
     }
 }

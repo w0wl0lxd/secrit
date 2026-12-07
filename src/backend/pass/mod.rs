@@ -428,6 +428,7 @@ impl Backend for PassBackend {
             nested_names: false,
             backups: true,
             binary_values: false,
+            gated: false,
         }
     }
 

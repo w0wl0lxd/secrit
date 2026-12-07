@@ -8,7 +8,13 @@
 //! - `SECRIT_TEST_GATE=allow`: open the write gate, see [`gate_open`].
 //! - `SECRIT_TEST_ANCESTOR_STOP=PID`: end the ancestor walk, see
 //!   [`ancestor_stop`].
+//! - `SECRIT_TEST_PIN_FILE`: override `/etc/secrit/pins.toml`, see
+//!   [`pin_file`].
+//! - `SECRIT_TEST_PIN_DIR`: override `/etc/secrit/pins`, see [`pin_dir`].
+//! - `SECRIT_TEST_ALLOW_USER_PIN=1`: accept a current-uid pin file in
+//!   [`crate::trust::check_root_file`], see [`allow_user_pin`].
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Run the actions that `SECRIT_TEST_HOOK` names for `step`. Actions:
@@ -127,6 +133,53 @@ pub fn ancestor_stop() -> Option<u32> {
 #[must_use]
 pub fn ancestor_stop() -> Option<u32> {
     None
+}
+
+/// Override the compile-time `/etc/secrit/pins.toml` path for integration
+/// tests (v0.2 plan 6.7.8). Never compiled into release or Nix builds.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn pin_file() -> Option<PathBuf> {
+    std::env::var_os("SECRIT_TEST_PIN_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[must_use]
+pub fn pin_file() -> Option<PathBuf> {
+    None
+}
+
+/// Override the compile-time `/etc/secrit/pins` directory for integration
+/// tests (v0.2 plan 6.7.8). Never compiled into release or Nix builds.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn pin_dir() -> Option<PathBuf> {
+    std::env::var_os("SECRIT_TEST_PIN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[must_use]
+pub fn pin_dir() -> Option<PathBuf> {
+    None
+}
+
+/// Whether `SECRIT_TEST_ALLOW_USER_PIN=1` permits a current-uid pin file in
+/// `trust::check_root_file` so unprivileged integration tests can exercise
+/// both the real user-owned pin refusal (unset) and valid pinned flows (`1`).
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn allow_user_pin() -> bool {
+    std::env::var_os("SECRIT_TEST_ALLOW_USER_PIN").is_some_and(|v| v == "1" || v == "true")
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[must_use]
+pub fn allow_user_pin() -> bool {
+    false
 }
 
 /// Whether the hooks are compiled in, for `--version` and `doctor` (T54).

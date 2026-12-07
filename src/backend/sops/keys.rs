@@ -100,6 +100,8 @@ pub struct Plugin {
     dir: PathBuf,
     /// The level from the config, if any.
     configured: Option<Level>,
+    /// Optional SSH private key file for signing `<dir>/MANIFEST`.
+    manifest_sign_key: Option<PathBuf>,
     /// The store name in the touch line.
     label: String,
     /// The sops runs that decrypt in this command, and the ones done.
@@ -153,6 +155,7 @@ impl KeySources {
                 dir,
                 level,
                 touch_timeout_secs,
+                manifest_sign_key,
             }) => {
                 s.plugin_dir = Some(dir.clone());
                 touch_timeout = Some(Duration::from_secs(*touch_timeout_secs));
@@ -167,6 +170,7 @@ impl KeySources {
                     stub: stub.clone(),
                     dir: dir.clone(),
                     configured: *level,
+                    manifest_sign_key: manifest_sign_key.clone(),
                     label,
                     planned: AtomicUsize::new(0),
                     done: AtomicUsize::new(0),
@@ -940,10 +944,55 @@ impl Plugin {
         &self.stub
     }
 
+    #[must_use]
+    pub fn plugin_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Configured level from `[stores.NAME.identity]`, if explicitly set.
+    #[must_use]
+    pub fn configured_level(&self) -> Option<Level> {
+        self.configured
+    }
+
+    /// Optional manifest signing key path from `[stores.NAME.identity]`.
+    #[must_use]
+    pub fn manifest_sign_key(&self) -> Option<&Path> {
+        self.manifest_sign_key.as_deref()
+    }
+
     /// The level in use: the config level, else [`DEFAULT_PLUGIN_LEVEL`].
     #[must_use]
     pub fn level(&self) -> Level {
         self.configured.unwrap_or(DEFAULT_PLUGIN_LEVEL)
+    }
+
+    /// Check the slot policy against an explicit effective `level` (for
+    /// example `max(config.level, pin.min_level)` on a gated store).
+    pub fn check_level_at(&self, level: Level) -> Result<(), BackendError> {
+        let stub = self.read_stub()?;
+        if stub.plugin == "yubikey" {
+            let slot = self.find_slot(&stub)?;
+            check_slot(level, &slot).map_err(|reason| unsafe_(&self.stub, reason))?;
+        }
+        if level > MAX_LEVEL {
+            return Err(unsafe_(
+                &self.stub,
+                format!(
+                    "level '{}' is not in this build yet; set level = \"touch\" on a slot with PIN policy never",
+                    level.as_str()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `recipient` matches any plain identity readable by the current
+    /// user (6.7.2 rule 4).
+    #[must_use]
+    pub fn is_plain_recipient(&self, recipient: &str) -> bool {
+        let key = first_two_fields(recipient);
+        self.plain_recipients().contains(&key)
     }
 
     fn no_terminal(&self) -> BackendError {
@@ -1060,22 +1109,7 @@ impl Plugin {
     /// rule 4), then the levels that this build cannot serve. Other plugins
     /// report no policy, so their level is not checked.
     pub fn check_level(&self) -> Result<(), BackendError> {
-        let stub = self.read_stub()?;
-        let level = self.level();
-        if stub.plugin == "yubikey" {
-            let slot = self.find_slot(&stub)?;
-            check_slot(level, &slot).map_err(|reason| unsafe_(&self.stub, reason))?;
-        }
-        if level > MAX_LEVEL {
-            return Err(unsafe_(
-                &self.stub,
-                format!(
-                    "level '{}' is not in this build yet; set level = \"touch\" on a slot with PIN policy never",
-                    level.as_str()
-                ),
-            ));
-        }
-        Ok(())
+        self.check_level_at(self.level())
     }
 
     /// The slot of `stub` in `age-plugin-yubikey --list`.
@@ -1155,6 +1189,50 @@ fn recipients(meta: &Map<String, Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Public keys of every plain identity that `env` exposes to this user:
+/// default age key file plus `~/.ssh/id_ed25519.pub` and `~/.ssh/id_rsa.pub`,
+/// plus any explicitly provided extra age key file. Used by `init --gated`
+/// and `doctor` to refuse plain recipients (6.7.2 rule 4, 6.7.9 rule 6).
+#[must_use]
+pub fn user_plain_recipients(env: &Env, extra_age_key: Option<&Path>) -> Vec<String> {
+    let mut sources: Vec<PathBuf> = paths::default_age_key_file(env).into_iter().collect();
+    if let Some(p) = extra_age_key {
+        sources.push(p.to_path_buf());
+    }
+    if let Some(home) = env("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) {
+        for k in ["id_ed25519.pub", "id_rsa.pub"] {
+            sources.push(home.join(".ssh").join(k));
+        }
+    }
+    let mut out = Vec::new();
+    for p in &sources {
+        let Ok(head) = read_head(p, MAX_STUB_BYTES) else {
+            continue;
+        };
+        for line in head
+            .bytes()
+            .split(|b| *b == b'\n')
+            .filter_map(|l| std::str::from_utf8(l).ok())
+        {
+            let line = line.trim();
+            if let Some(pk) = line.strip_prefix("# public key:") {
+                out.push(pk.trim().to_owned());
+            } else if line.starts_with("ssh-") {
+                out.push(first_two_fields(line));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Normalize a recipient string for comparison against [`user_plain_recipients`].
+#[must_use]
+pub fn normalize_recipient(r: &str) -> String {
+    first_two_fields(r.trim())
 }
 
 /// `ssh-ed25519 AAAA…` without the comment; an age key as it is.

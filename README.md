@@ -75,6 +75,19 @@ Read this first.
   own files (T55). Security.framework and `CFData` buffers also keep copies in memory
   that secrit cannot wipe; secrit copies values into its own zeroized buffer at once
   (T56).
+- **Gated stores (same-uid residuals, §6.7.13).** Until coding agents run under a
+  separate uid, a same-uid agent that becomes root, reads keystrokes or drives the
+  owner's terminal passes every gate (`doctor` reports these host boundary conditions).
+  An agent can win the touch race by starting a decrypt at the moment the owner touches
+  for another request (the touch line names the file and count, and an extra blink is the
+  only other signal), or steal the data key of a command that it started and the owner
+  touched — rule for the owner: touch only for a command that you typed in your own
+  terminal. `sops-nix` does not verify the signed manifest, and a rollback to an older
+  signed pair of `MANIFEST` and files is not detected without a trusted counter store.
+  Any process that reaches the card can block the PIN and PUK and erase the token key
+  (the required backup recipient recovers the store). During a write, a same-uid process
+  can read the one-time readback key and learn that file's data key. An agent can also
+  change your shell configuration or `PATH` so that your own `secrit` runs a wrapper.
 
 ## Install
 
@@ -304,10 +317,45 @@ For a plugin identity, secrit:
   `level 'strict' needs PIN policy always; slot 1 on serial N has once`.
 
 This build serves the levels up to `touch`: touch policy `always` and PIN policy `never`.
-`session` and `strict` are refused after the slot check. secrit checks the slot policy of
-age-plugin-yubikey only; `doctor` says when it cannot check another plugin. A fido2-hmac
-key in its native X25519 form (`age1...`) looks like any other age key, so secrit cannot
-refuse it.
+`session` (PC/SC PIN once per command) waits for owner hardware lab tests LT1–LT8, and
+`strict` waits for v0.3; both are refused after the slot check. secrit checks the slot
+policy of age-plugin-yubikey only; `doctor` says when it cannot check another plugin. A
+fido2-hmac key in its native X25519 form (`age1...`) looks like any other age key, so
+secrit cannot refuse it.
+
+**Gated store (`format = "yaml-dir"` with a `plugin` identity).** Combining `yaml-dir`
+with a `plugin` identity enables a gated store with a root-owned pin and a signed
+manifest:
+
+- **Root pin (`/etc/secrit/pins.toml` or `/etc/secrit/pins/<store>.toml`).** Must be
+  owned by root and not writable by group or others (every traversed directory and
+  `/nix/store` target is checked). The NixOS module `nixosModules.default` renders
+  `programs.secrit.pins.<store>` into `/etc/secrit/pins/<store>.toml`. Pins are keyed by
+  both store name and directory `(st_dev, st_ino)`, so user config cannot redirect or
+  alias a pinned directory. Each pin fixes the directory, exact recipient set (token,
+  host, and required backup), plugin binary path, `min_level` (user config can raise it,
+  never lower it), optional attestation digest, and `manifest_verify_key`.
+- **Signed manifest (`MANIFEST` + `MANIFEST.sig`).** Every `<NAME>.yaml` file's SHA-256
+  digest is recorded in `<dir>/MANIFEST` and signed with
+  `ssh-keygen -Y sign -n secrit-manifest` (using `identity.manifest_sign_key`, e.g. an
+  `sk-ssh-ed25519` touch key). Before any decrypt or plugin unwrap, secrit verifies
+  `MANIFEST.sig` against the root-pinned `manifest_verify_key`, verifies the file's
+  YAML key matches its filename (`{NAME, sops}`), checks age-only recipients equal the
+  pin, and rejects uncovered, modified, or stray files with exit 3 and 0 touches.
+- **Touch counts.** `store`, `store --replace`, and `rm` encrypt without touching the
+  decrypt token and cost 1 manifest signing touch; `ls` and `doctor` cost 0 touches;
+  `get NAME` costs 1 decrypt touch; multi-name `run --file` prints
+  `<N> names in <store>: <N> touches` before decrypting. Under agent detection or with no
+  `/dev/tty`, every gated decrypt (including `run --file`) is refused with exit 3.
+  Gated backups always live outside the store directory.
+- **`secrit sign [--store NAME]`** lists added, modified, and removed files with escaped
+  names, byte sizes, SHA-256 prefixes, and recipient checks; requires the write gate
+  (typed store name under agent detection, refused with no `/dev/tty`); re-hashes under
+  the manifest lock; and signs with 1 touch.
+- **`secrit init --gated`** sets up a gated store (`--identity-file`, `--plugin-dir`,
+  `--host-recipient`, `--backup-recipient`, `--sops-dir`, optional `--manifest-sign-key`),
+  refuses plain user keys and missing backup recipients, signs an initial empty manifest,
+  and prints the NixOS `programs.secrit.pins` snippet and card-hardening reminder.
 
 ## Set up a store
 

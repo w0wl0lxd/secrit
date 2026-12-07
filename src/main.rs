@@ -15,9 +15,11 @@ mod git;
 mod handoff;
 mod harden;
 mod lock;
+mod manifest;
 mod mask;
 mod name;
 mod paths;
+mod pin;
 mod report;
 mod secret;
 mod signals;
@@ -250,6 +252,13 @@ fn dispatch_simple(
             sops_config,
             age_key,
             write_sops_config,
+            gated,
+            identity_file,
+            plugin_dir,
+            host_recipient,
+            backup_recipient,
+            manifest_sign_key,
+            manifest_verify_key,
             dry_run,
         } => cmd::init::run(
             config,
@@ -264,9 +273,17 @@ fn dispatch_simple(
                 sops_config,
                 age_key,
                 write_sops_config,
+                gated,
+                identity_file,
+                plugin_dir,
+                host_recipient,
+                backup_recipient,
+                manifest_sign_key,
+                manifest_verify_key,
                 dry_run,
             },
         ),
+        Command::Sign => cmd::sign::run(config, store, quiet),
         Command::Doctor { json } => cmd::doctor::run(config, store, json, quiet, hardened),
         Command::Wire {
             name,

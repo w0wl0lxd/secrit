@@ -263,6 +263,10 @@
               (
                 { lib, ... }:
                 {
+                  options.assertions = lib.mkOption {
+                    type = lib.types.listOf lib.types.anything;
+                    default = [ ];
+                  };
                   options.environment.etc = lib.mkOption {
                     type = lib.types.attrsOf (
                       lib.types.submodule {
@@ -296,6 +300,7 @@
           };
           nixosPinFile = nixosEval.config.environment.etc."secrit/pins/vault.toml".source;
           nixosPinMode = nixosEval.config.environment.etc."secrit/pins/vault.toml".mode;
+          nixosAssertionsOk = builtins.all (a: a.assertion) nixosEval.config.assertions;
         in
         {
           package = p.secrit;
@@ -360,6 +365,7 @@
           # S8b: nixosModules.default renders /etc/secrit/pins/<store>.toml
           # with mode 0444 and every required pin key.
           nixos-module = pkgs.runCommand "secrit-nixos-module-check" { } ''
+            test "${if nixosAssertionsOk then "ok" else "fail"}" = "ok"
             cat ${nixosPinFile}
             test "${nixosPinMode}" = "0444"
             grep -q '^dir = "/etc/nixos/secrets/vault"$' ${nixosPinFile}

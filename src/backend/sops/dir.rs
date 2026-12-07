@@ -1084,7 +1084,16 @@ impl SopsDirBackend {
         json_doc.extend_from_slice(b"}\n");
 
         let ephemeral = EphemeralAgeKey::generate()?;
+        // Place plugin recipients (`age1<plugin>1...`) before native `age1...`
+        // recipients so `sops decrypt` tries the token stanza first instead of
+        // spawning the age plugin once per preceding non-plugin stanza.
         let mut all_recips = expected_recips.clone();
+        all_recips.sort_by_key(|r| {
+            let is_plugin = r
+                .strip_prefix("age1")
+                .is_some_and(|rest| rest.contains('1'));
+            (!is_plugin, r.clone())
+        });
         all_recips.push(ephemeral.recipient.clone());
 
         let target = self.target(Some(name));

@@ -705,8 +705,16 @@ fn init_gated_checks_and_outputs_pin_snippet() {
     let _ = std::fs::remove_file(&default_key);
 
     // 4. Happy path: creates dir, signs empty manifest, writes config, prints pin snippet.
+    let mut init_cmd = g.cmd_with_pin();
+    let init_path = std::env::join_paths([
+        g.env.sops.parent().unwrap(),
+        g.env.age_keygen.parent().unwrap(),
+        g.env.ssh_keygen.parent().unwrap(),
+    ])
+    .unwrap();
+    init_cmd.env("PATH", init_path);
     let out = run_cmd(
-        g.cmd_with_pin(),
+        init_cmd,
         [
             "--config",
             new_cfg.to_str().unwrap(),

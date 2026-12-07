@@ -19,6 +19,10 @@ pub const DEFAULT_LENGTH: usize = 32;
 /// expected redraw count is close to 1.
 const MAX_STRICT_ATTEMPTS: usize = 10_000;
 
+/// Maximum refill rounds per `draw_chars` call when rejection sampling skips
+/// every byte in a chunk, so a broken or adversarial RNG cannot spin forever.
+const MAX_DRAW_ROUNDS: usize = 10_000;
+
 /// Lowercase ASCII letters (`a-z`, 26 symbols).
 const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
 /// Uppercase ASCII letters (`A-Z`, 26 symbols).
@@ -167,7 +171,7 @@ impl Spec {
 }
 
 /// Errors from validating generation parameters or drawing random bytes.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum GenError {
     #[error("length must be at least 1")]
     ZeroLength,
@@ -321,7 +325,12 @@ where
     F: FnMut(&mut [u8]) -> Result<(), GenError>,
 {
     let mut written = 0;
+    let mut rounds = 0usize;
     while written < out.len() {
+        if rounds >= MAX_DRAW_ROUNDS {
+            return Err(GenError::RngFailed);
+        }
+        rounds += 1;
         fill(scratch)?;
         for &b in scratch.iter() {
             if let Some(ch) = sample_byte(b, alphabet) {
@@ -347,7 +356,7 @@ mod tests {
         Charset::Base64url,
     ];
 
-    /// Deterministic SplitMix64 PRNG for tests only (T46 fixed-seed
+    /// Deterministic `SplitMix64` PRNG for tests only (T46 fixed-seed
     /// statistical check). Never used in production.
     struct TestRng(u64);
 
@@ -364,12 +373,11 @@ mod tests {
             z ^ (z >> 31)
         }
 
-        fn fill(&mut self, buf: &mut [u8]) -> Result<(), GenError> {
+        fn fill(&mut self, buf: &mut [u8]) {
             for chunk in buf.chunks_mut(8) {
                 let bytes = self.next_u64().to_le_bytes();
                 chunk.copy_from_slice(&bytes[..chunk.len()]);
             }
-            Ok(())
         }
     }
 
@@ -450,7 +458,10 @@ mod tests {
                     strict: false,
                 },
                 false,
-                |buf| rng.fill(buf),
+                |buf| {
+                    rng.fill(buf);
+                    Ok(())
+                },
             )
             .unwrap();
             let alpha = charset.alphabet();
@@ -645,7 +656,10 @@ mod tests {
                         strict: true,
                     },
                     true,
-                    |buf| rng.fill(buf),
+                    |buf| {
+                        rng.fill(buf);
+                        Ok(())
+                    },
                 )
                 .unwrap();
                 assert_eq!(val.expose().len(), 24);
@@ -741,5 +755,66 @@ mod tests {
 
         let raw = generate(Spec::Bytes { count: 32 }, false).unwrap();
         assert_eq!(raw.expose().len(), 32);
+    }
+
+    #[test]
+    fn rng_error_propagates_as_rng_failed() {
+        let chars_err = generate_with(
+            Spec::Chars {
+                length: DEFAULT_LENGTH,
+                charset: Charset::Alnum,
+                strict: false,
+            },
+            false,
+            |_buf| Err(GenError::RngFailed),
+        );
+        assert!(matches!(chars_err, Err(GenError::RngFailed)));
+
+        let bytes_err = generate_with(Spec::Bytes { count: 16 }, false, |_buf| {
+            Err(GenError::RngFailed)
+        });
+        assert!(matches!(bytes_err, Err(GenError::RngFailed)));
+    }
+
+    #[test]
+    fn rejected_byte_exhaustion_returns_rng_failed() {
+        // For ALNUM (len 62), rejection_limit is 248, so 0xff is always rejected.
+        let mut calls = 0usize;
+        let err = generate_with(
+            Spec::Chars {
+                length: DEFAULT_LENGTH,
+                charset: Charset::Alnum,
+                strict: false,
+            },
+            false,
+            |buf| {
+                calls += 1;
+                buf.fill(0xff);
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(GenError::RngFailed)));
+        assert_eq!(calls, MAX_DRAW_ROUNDS);
+    }
+
+    #[test]
+    fn strict_exhaustion_returns_strict_exhausted() {
+        // Byte 0 always maps to 'A', which lacks lowercase and digit classes.
+        let mut calls = 0usize;
+        let err = generate_with(
+            Spec::Chars {
+                length: DEFAULT_LENGTH,
+                charset: Charset::Alnum,
+                strict: true,
+            },
+            false,
+            |buf| {
+                calls += 1;
+                buf.fill(0);
+                Ok(())
+            },
+        );
+        assert!(matches!(err, Err(GenError::StrictExhausted)));
+        assert_eq!(calls, MAX_STRICT_ATTEMPTS);
     }
 }

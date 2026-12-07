@@ -93,6 +93,30 @@ fn generate_default_stores_32_alnum_chars_and_never_prints_value() {
     assert_eq!(raw, stored.as_bytes());
 }
 
+/// Nested names (`a/b`) work with `generate` on a hierarchical YAML store.
+#[test]
+fn generate_nested_name_stores_and_reads_back() {
+    let env = TestEnv::new();
+    let out = env.run(["generate", "a/b"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "generate wrote to stdout");
+    assert!(
+        stderr(&out).contains("stored a/b (32 chars, ~190 bits)"),
+        "{}",
+        stderr(&out)
+    );
+
+    let val = env.decrypt_at("a/b").unwrap();
+    let stored = val.as_str().expect("stored value must be a string");
+    assert_eq!(stored.len(), 32);
+    assert!(stored.bytes().all(|b| b.is_ascii_alphanumeric()));
+    assert_absent(&out, stored);
+
+    let (get_out, raw) = get_stdout(&env, "a/b");
+    assert_eq!(code(&get_out), 0, "{}", stderr(&get_out));
+    assert_eq!(raw, stored.as_bytes());
+}
+
 /// Every charset and `--strict` produce valid values of the requested length
 /// and never print the generated value.
 #[test]
@@ -250,6 +274,26 @@ fn generate_bytes_on_binary_store_and_refused_on_yaml_store() {
     let out = bin_env.run(["generate", "weakbin", "--bytes", "15"], None);
     assert_eq!(code(&out), 3, "{}", stderr(&out));
     assert!(!dir.join("weakbin.bin").exists());
+
+    // With --allow-weak, 15 raw bytes are accepted and decrypt to 15 bytes.
+    let out = bin_env.run(
+        ["generate", "weakbin", "--bytes", "15", "--allow-weak"],
+        None,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    assert!(
+        stderr(&out).contains("stored weakbin (15 bytes, ~120 bits)"),
+        "{}",
+        stderr(&out)
+    );
+    let weak_decrypted = decrypt_binary_file(&bin_env, &dir.join("weakbin.bin"));
+    assert_eq!(weak_decrypted.len(), 15);
+    assert!(
+        !out.stderr
+            .windows(15)
+            .any(|w| w == weak_decrypted.as_slice())
+    );
 
     // 32 bytes = 256 bits -> stored and decrypts to exact 32 bytes.
     let out = bin_env.run(["generate", "key32", "--bytes", "32"], None);

@@ -243,9 +243,9 @@ fn locked_keychain_refuses_get_and_allows_ls() {
     assert_eq!(f.dirs().ls(), ["n"]);
 
     let (out, got) = get_to_file(&f, false, "n");
-    assert_eq!(code(&out), 3, "{}", stderr(&out));
+    let get_err = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert_eq!(code(&out), 3, "{get_err}");
     assert!(got.is_empty(), "locked keychain returned data");
-    let get_err = stderr(&out);
     assert!(get_err.contains("is locked"), "{get_err}");
     assert!(
         get_err.contains("security unlock-keychain"),

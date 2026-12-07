@@ -438,7 +438,10 @@ fn dot_vs_underscore_collides_for_env_but_not_systemd() {
 #[test]
 fn dotenv_target_on_dotenv_store_prints_sops_exec_env() {
     let env = TestEnv::with_format("dotenv");
-    assert_eq!(code(&env.store_value("API_KEY", b"secret\n")), 0);
+    assert_eq!(
+        code(&env.store_value("API_KEY", b"dotenv-canary-9a3f\n")),
+        0
+    );
 
     let out = env.run(["wire", "API_KEY", "--format", "dotenv"], None);
     assert_eq!(code(&out), 0, "{}", stderr(&out));
@@ -446,7 +449,7 @@ fn dotenv_target_on_dotenv_store_prints_sops_exec_env() {
         stdout(&out),
         format!("sops exec-env {} 'CMD'\n", env.store_file.display())
     );
-    assert!(!stdout(&out).contains("secret"));
+    assert!(!stdout(&out).contains("dotenv-canary-9a3f"));
 
     for args in [
         &["wire", "API_KEY", "--owner", "u", "--format", "nix"][..],

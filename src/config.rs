@@ -67,6 +67,12 @@ pub enum ConfigError {
     BadPrefix { key: String },
     #[error("config key {key} must not be empty")]
     Empty { key: String },
+    #[cfg(not(target_os = "macos"))]
+    #[error("backend '{backend}' is only supported on {platform}")]
+    UnsupportedBackend {
+        backend: &'static str,
+        platform: &'static str,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +105,8 @@ struct RawStore {
     age_key_file: Option<String>,
     collection: Option<String>,
     unlock: Option<Unlock>,
+    service: Option<String>,
+    keychain: Option<String>,
     dir: Option<String>,
     prefix: Option<String>,
     gnupg_home: Option<String>,
@@ -165,6 +173,8 @@ pub enum BackendKind {
     SecretService,
     /// The password-store layout: one gpg file per name (v0.2 plan 6.4).
     Pass,
+    /// The macOS Keychain (v0.2 plan 6.5, S18).
+    Keychain,
 }
 
 impl BackendKind {
@@ -175,6 +185,7 @@ impl BackendKind {
             BackendKind::Sops => "sops",
             BackendKind::Pass => "pass",
             BackendKind::SecretService => "secret-service",
+            BackendKind::Keychain => "keychain",
         }
     }
 }
@@ -233,16 +244,14 @@ impl StoreConfig {
         match &self.backend {
             BackendConfig::Sops(sops) => Some(sops),
             BackendConfig::Pass(_) | BackendConfig::SecretService(_) => None,
+            #[cfg(target_os = "macos")]
+            BackendConfig::Keychain(_) => None,
         }
     }
 
     #[must_use]
     pub fn kind(&self) -> BackendKind {
-        match &self.backend {
-            BackendConfig::Sops(_) => BackendKind::Sops,
-            BackendConfig::Pass(_) => BackendKind::Pass,
-            BackendConfig::SecretService(_) => BackendKind::SecretService,
-        }
+        self.backend.kind()
     }
 
     /// [`Self::sops`], for the commands that only a sops store supports.
@@ -258,6 +267,8 @@ pub enum BackendConfig {
     Sops(SopsStore),
     Pass(PassStore),
     SecretService(SecretServiceStore),
+    #[cfg(target_os = "macos")]
+    Keychain(KeychainStore),
 }
 
 impl BackendConfig {
@@ -267,8 +278,29 @@ impl BackendConfig {
             BackendConfig::Sops(_) => BackendKind::Sops,
             BackendConfig::Pass(_) => BackendKind::Pass,
             BackendConfig::SecretService(_) => BackendKind::SecretService,
+            #[cfg(target_os = "macos")]
+            BackendConfig::Keychain(_) => BackendKind::Keychain,
         }
     }
+}
+
+/// The settings of a macOS Keychain store (v0.2 plan 5.8, 6.5, S18).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeychainStore {
+    /// The Keychain generic-password `service` attribute; default
+    /// `secrit.<store name>`.
+    pub service: String,
+    /// Optional keychain file path; `None` uses the user's default login
+    /// keychain.
+    pub keychain: Option<PathBuf>,
+}
+
+/// The default Keychain service name for `store` (`secrit.<store>`).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn default_keychain_service(store: &str) -> String {
+    format!("secrit.{store}")
 }
 
 /// The settings of a pass layout store.
@@ -693,18 +725,34 @@ fn parse_keys(
 /// backend takes is an error, so a typo of the `backend` value is not
 /// silently a store with other defaults.
 fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, ConfigError> {
-    let backend = s.backend.name();
+    match s.backend {
+        BackendKind::Sops => parse_sops_store(name, s, home),
+        BackendKind::Pass => parse_pass_store(name, s, home),
+        BackendKind::SecretService => parse_secret_service_store(name, s),
+        BackendKind::Keychain => parse_keychain_store(name, s, home),
+    }
+}
+
+fn refuse_foreign_key(
+    present: bool,
+    store: &str,
+    key: &str,
+    backend: &'static str,
+) -> Result<(), ConfigError> {
+    if present {
+        Err(ConfigError::ForeignKey {
+            key: format!("stores.{store}.{key}"),
+            backend,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn parse_pass_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, ConfigError> {
+    let backend = BackendKind::Pass.name();
     let key = |k: &str| format!("stores.{name}.{k}");
-    let refuse = |present: bool, k: &str| {
-        if present {
-            Err(ConfigError::ForeignKey {
-                key: key(k),
-                backend,
-            })
-        } else {
-            Ok(())
-        }
-    };
+    let refuse = |present: bool, k: &str| refuse_foreign_key(present, name, k, backend);
     let path = |v: Option<String>, k: &str| v.map(|v| expand(&v, home, &key(k))).transpose();
     let required = |v: Option<String>, k: &str| -> Result<PathBuf, ConfigError> {
         let v = v.ok_or_else(|| ConfigError::MissingKey {
@@ -713,72 +761,132 @@ fn parse_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, Co
         })?;
         expand(&v, home, &key(k))
     };
-    match s.backend {
-        BackendKind::Sops => parse_sops_store(name, s, home),
-        BackendKind::Pass => {
-            refuse(s.collection.is_some(), "collection")?;
-            refuse(s.unlock.is_some(), "unlock")?;
-            refuse(s.file.is_some(), "file")?;
-            refuse(s.format.is_some(), "format")?;
-            refuse(s.sops_config.is_some(), "sops_config")?;
-            refuse(s.age_key_file.is_some(), "age_key_file")?;
-            // `wire` emits sops-nix stanzas only.
-            refuse(s.wire_hint.is_some(), "wire_hint")?;
-            refuse(s.age_ssh_key_file.is_some(), "age_ssh_key_file")?;
-            refuse(s.age_key_cmd.is_some(), "age_key_cmd")?;
-            refuse(
-                s.age_key_cmd_timeout_secs.is_some(),
-                "age_key_cmd_timeout_secs",
-            )?;
-            refuse(s.age_plugin_dir.is_some(), "age_plugin_dir")?;
-            refuse(s.identity.is_some(), "identity")?;
-            Ok(BackendConfig::Pass(PassStore {
-                dir: required(s.dir, "dir")?,
-                prefix: s
-                    .prefix
-                    .map(|p| parse_prefix(&p, &key("prefix")))
-                    .transpose()?
-                    .flatten(),
-                gnupg_home: path(s.gnupg_home, "gnupg_home")?,
-                value: s.value.unwrap_or_default(),
-                pinentry: s.pinentry.unwrap_or_default(),
-            }))
-        }
-        BackendKind::SecretService => {
-            refuse(s.file.is_some(), "file")?;
-            refuse(s.format.is_some(), "format")?;
-            refuse(s.sops_config.is_some(), "sops_config")?;
-            refuse(s.age_key_file.is_some(), "age_key_file")?;
-            refuse(s.dir.is_some(), "dir")?;
-            refuse(s.prefix.is_some(), "prefix")?;
-            refuse(s.gnupg_home.is_some(), "gnupg_home")?;
-            refuse(s.value.is_some(), "value")?;
-            refuse(s.pinentry.is_some(), "pinentry")?;
-            // `store` prints the wire hint only for a sops store.
-            refuse(s.wire_hint.is_some(), "wire_hint")?;
-            // The sops key sources (S8) do not apply to the daemon.
-            refuse(s.age_ssh_key_file.is_some(), "age_ssh_key_file")?;
-            refuse(s.age_key_cmd.is_some(), "age_key_cmd")?;
-            refuse(
-                s.age_key_cmd_timeout_secs.is_some(),
-                "age_key_cmd_timeout_secs",
-            )?;
-            refuse(s.age_plugin_dir.is_some(), "age_plugin_dir")?;
-            refuse(s.identity.is_some(), "identity")?;
-            let collection = s
-                .collection
-                .unwrap_or_else(|| DEFAULT_COLLECTION.to_owned());
-            if collection.is_empty() {
-                return Err(ConfigError::Empty {
-                    key: key("collection"),
-                });
-            }
-            Ok(BackendConfig::SecretService(SecretServiceStore {
-                collection,
-                unlock: s.unlock.unwrap_or_default(),
-            }))
-        }
+    refuse(s.collection.is_some(), "collection")?;
+    refuse(s.unlock.is_some(), "unlock")?;
+    refuse(s.service.is_some(), "service")?;
+    refuse(s.keychain.is_some(), "keychain")?;
+    refuse(s.file.is_some(), "file")?;
+    refuse(s.format.is_some(), "format")?;
+    refuse(s.sops_config.is_some(), "sops_config")?;
+    refuse(s.age_key_file.is_some(), "age_key_file")?;
+    // `wire` emits sops-nix stanzas only.
+    refuse(s.wire_hint.is_some(), "wire_hint")?;
+    refuse(s.age_ssh_key_file.is_some(), "age_ssh_key_file")?;
+    refuse(s.age_key_cmd.is_some(), "age_key_cmd")?;
+    refuse(
+        s.age_key_cmd_timeout_secs.is_some(),
+        "age_key_cmd_timeout_secs",
+    )?;
+    refuse(s.age_plugin_dir.is_some(), "age_plugin_dir")?;
+    refuse(s.identity.is_some(), "identity")?;
+    Ok(BackendConfig::Pass(PassStore {
+        dir: required(s.dir, "dir")?,
+        prefix: s
+            .prefix
+            .map(|p| parse_prefix(&p, &key("prefix")))
+            .transpose()?
+            .flatten(),
+        gnupg_home: path(s.gnupg_home, "gnupg_home")?,
+        value: s.value.unwrap_or_default(),
+        pinentry: s.pinentry.unwrap_or_default(),
+    }))
+}
+
+fn parse_secret_service_store(name: &str, s: RawStore) -> Result<BackendConfig, ConfigError> {
+    let backend = BackendKind::SecretService.name();
+    let key = |k: &str| format!("stores.{name}.{k}");
+    let refuse = |present: bool, k: &str| refuse_foreign_key(present, name, k, backend);
+    refuse(s.file.is_some(), "file")?;
+    refuse(s.format.is_some(), "format")?;
+    refuse(s.sops_config.is_some(), "sops_config")?;
+    refuse(s.age_key_file.is_some(), "age_key_file")?;
+    refuse(s.service.is_some(), "service")?;
+    refuse(s.keychain.is_some(), "keychain")?;
+    refuse(s.dir.is_some(), "dir")?;
+    refuse(s.prefix.is_some(), "prefix")?;
+    refuse(s.gnupg_home.is_some(), "gnupg_home")?;
+    refuse(s.value.is_some(), "value")?;
+    refuse(s.pinentry.is_some(), "pinentry")?;
+    // `store` prints the wire hint only for a sops store.
+    refuse(s.wire_hint.is_some(), "wire_hint")?;
+    // The sops key sources (S8) do not apply to the daemon.
+    refuse(s.age_ssh_key_file.is_some(), "age_ssh_key_file")?;
+    refuse(s.age_key_cmd.is_some(), "age_key_cmd")?;
+    refuse(
+        s.age_key_cmd_timeout_secs.is_some(),
+        "age_key_cmd_timeout_secs",
+    )?;
+    refuse(s.age_plugin_dir.is_some(), "age_plugin_dir")?;
+    refuse(s.identity.is_some(), "identity")?;
+    let collection = s
+        .collection
+        .unwrap_or_else(|| DEFAULT_COLLECTION.to_owned());
+    if collection.is_empty() {
+        return Err(ConfigError::Empty {
+            key: key("collection"),
+        });
     }
+    Ok(BackendConfig::SecretService(SecretServiceStore {
+        collection,
+        unlock: s.unlock.unwrap_or_default(),
+    }))
+}
+
+/// Parse a `backend = "keychain"` store table on macOS, or refuse it with a
+/// clear platform error on non-macOS builds (v0.2 plan 5.8, S18).
+#[cfg(target_os = "macos")]
+fn parse_keychain_store(
+    name: &str,
+    s: RawStore,
+    home: &Path,
+) -> Result<BackendConfig, ConfigError> {
+    let backend = BackendKind::Keychain.name();
+    let key = |k: &str| format!("stores.{name}.{k}");
+    let refuse = |present: bool, k: &str| refuse_foreign_key(present, name, k, backend);
+    refuse(s.file.is_some(), "file")?;
+    refuse(s.format.is_some(), "format")?;
+    refuse(s.sops_config.is_some(), "sops_config")?;
+    refuse(s.age_key_file.is_some(), "age_key_file")?;
+    refuse(s.collection.is_some(), "collection")?;
+    refuse(s.unlock.is_some(), "unlock")?;
+    refuse(s.dir.is_some(), "dir")?;
+    refuse(s.prefix.is_some(), "prefix")?;
+    refuse(s.gnupg_home.is_some(), "gnupg_home")?;
+    refuse(s.value.is_some(), "value")?;
+    refuse(s.pinentry.is_some(), "pinentry")?;
+    refuse(s.wire_hint.is_some(), "wire_hint")?;
+    refuse(s.age_ssh_key_file.is_some(), "age_ssh_key_file")?;
+    refuse(s.age_key_cmd.is_some(), "age_key_cmd")?;
+    refuse(
+        s.age_key_cmd_timeout_secs.is_some(),
+        "age_key_cmd_timeout_secs",
+    )?;
+    refuse(s.age_plugin_dir.is_some(), "age_plugin_dir")?;
+    refuse(s.identity.is_some(), "identity")?;
+    let service = s.service.unwrap_or_else(|| default_keychain_service(name));
+    if service.is_empty() {
+        return Err(ConfigError::Empty {
+            key: key("service"),
+        });
+    }
+    let keychain = s
+        .keychain
+        .map(|v| expand(&v, home, &key("keychain")))
+        .transpose()?;
+    Ok(BackendConfig::Keychain(KeychainStore { service, keychain }))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::needless_pass_by_value, reason = "matches macOS signature")]
+fn parse_keychain_store(
+    _name: &str,
+    _s: RawStore,
+    _home: &Path,
+) -> Result<BackendConfig, ConfigError> {
+    Err(ConfigError::UnsupportedBackend {
+        backend: BackendKind::Keychain.name(),
+        platform: "macOS",
+    })
 }
 
 fn parse_sops_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfig, ConfigError> {
@@ -804,6 +912,8 @@ fn parse_sops_store(name: &str, s: RawStore, home: &Path) -> Result<BackendConfi
     };
     refuse(s.collection.is_some(), "collection")?;
     refuse(s.unlock.is_some(), "unlock")?;
+    refuse(s.service.is_some(), "service")?;
+    refuse(s.keychain.is_some(), "keychain")?;
     refuse(s.prefix.is_some(), "prefix")?;
     refuse(s.gnupg_home.is_some(), "gnupg_home")?;
     refuse(s.value.is_some(), "value")?;
@@ -1087,7 +1197,7 @@ timeout_secs = 5
         let e = parse(&format!("{head}file = \"/s.yaml\"\nfiel = \"/x\"\n")).unwrap_err();
         assert_eq!(
             e.to_string(),
-            "invalid config file /c.toml: line 6, column 1: unknown field `fiel`, expected one of `backend`, `file`, `format`, `sops_config`, `age_key_file`, `collection`, `unlock`, `dir`, `prefix`, `gnupg_home`, `value`, `pinentry`, `wire_hint`, `age_ssh_key_file`, `age_key_cmd`, `age_key_cmd_timeout_secs`, `age_plugin_dir`, `identity`"
+            "invalid config file /c.toml: line 6, column 1: unknown field `fiel`, expected one of `backend`, `file`, `format`, `sops_config`, `age_key_file`, `collection`, `unlock`, `service`, `keychain`, `dir`, `prefix`, `gnupg_home`, `value`, `pinentry`, `wire_hint`, `age_ssh_key_file`, `age_key_cmd`, `age_key_cmd_timeout_secs`, `age_plugin_dir`, `identity`"
         );
         let e = parse(&format!("{head}file = 5\n")).unwrap_err();
         assert_eq!(
@@ -1528,6 +1638,110 @@ timeout_secs = 5
             parse("[stores.p]\nbackend = \"pass\"\ndir = \"/d\"\nvalue = \"all\"\n"),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    /// v0.2 plan 5.8, S18: `backend = "keychain"` parses on macOS with
+    /// default service `secrit.<store>`, optional `keychain` path, and
+    /// refuses foreign keys; on non-macOS it reports a platform error.
+    #[test]
+    fn keychain_store_parsing_and_platform_error() {
+        #[cfg(target_os = "macos")]
+        {
+            let c = parse("[stores.mac]\nbackend = \"keychain\"\n").unwrap();
+            let s = c.store(Some("mac")).unwrap();
+            assert_eq!(s.kind(), BackendKind::Keychain);
+            assert!(s.sops().is_none());
+            assert!(matches!(s.require_sops(), Err(ConfigError::NotSops(_))));
+            assert_eq!(
+                s.backend,
+                BackendConfig::Keychain(KeychainStore {
+                    service: "secrit.mac".into(),
+                    keychain: None,
+                })
+            );
+
+            let c = parse(
+                "[stores.mac]\nbackend = \"keychain\"\nservice = \"custom.svc\"\nkeychain = \"~/Library/Keychains/test.keychain-db\"\n",
+            )
+            .unwrap();
+            assert_eq!(
+                c.store(Some("mac")).unwrap().backend,
+                BackendConfig::Keychain(KeychainStore {
+                    service: "custom.svc".into(),
+                    keychain: Some(PathBuf::from("/home/u/Library/Keychains/test.keychain-db")),
+                })
+            );
+
+            let empty =
+                parse("[stores.mac]\nbackend = \"keychain\"\nservice = \"\"\n").unwrap_err();
+            assert_eq!(
+                empty.to_string(),
+                "config key stores.mac.service must not be empty"
+            );
+
+            let rel =
+                parse("[stores.mac]\nbackend = \"keychain\"\nkeychain = \"rel.keychain-db\"\n")
+                    .unwrap_err();
+            assert!(matches!(rel, ConfigError::RelativePath { .. }), "{rel}");
+
+            for extra in [
+                "file = \"/s.yaml\"\n",
+                "collection = \"default\"\n",
+                "dir = \"/d\"\n",
+                "wire_hint = true\n",
+            ] {
+                let e =
+                    parse(&format!("[stores.mac]\nbackend = \"keychain\"\n{extra}")).unwrap_err();
+                let key = extra.split(' ').next().unwrap();
+                assert_eq!(
+                    e.to_string(),
+                    format!(
+                        "config key stores.mac.{key} does not apply to the keychain backend; remove it"
+                    )
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let e = parse("[stores.mac]\nbackend = \"keychain\"\n").unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    ConfigError::UnsupportedBackend {
+                        backend: "keychain",
+                        platform: "macOS"
+                    }
+                ),
+                "{e}"
+            );
+            assert_eq!(
+                e.to_string(),
+                "backend 'keychain' is only supported on macOS"
+            );
+        }
+        // Foreign keychain keys are rejected on other backends on every OS.
+        for (backend, body) in [
+            ("sops", "file = \"/s.yaml\"\n"),
+            ("pass", "dir = \"/d\"\n"),
+            ("secret-service", ""),
+        ] {
+            for extra in [
+                "service = \"secrit.a\"\n",
+                "keychain = \"/tmp/k.keychain-db\"\n",
+            ] {
+                let e = parse(&format!(
+                    "[stores.a]\nbackend = \"{backend}\"\n{body}{extra}"
+                ))
+                .unwrap_err();
+                let key = extra.split(' ').next().unwrap();
+                assert_eq!(
+                    e.to_string(),
+                    format!(
+                        "config key stores.a.{key} does not apply to the {backend} backend; remove it"
+                    )
+                );
+            }
+        }
     }
 
     #[test]

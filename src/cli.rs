@@ -255,6 +255,8 @@ pub enum InitBackend {
     Pass,
     /// A Secret Service collection on the session bus (gnome-keyring, KWallet, KeePassXC)
     SecretService,
+    /// The macOS Keychain (macOS only)
+    Keychain,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

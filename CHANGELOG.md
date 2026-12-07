@@ -8,6 +8,25 @@ All notable changes to this project are recorded here. The format follows
 
 ### Added
 
+- macOS Keychain backend (v0.2 plan 6.5, S18):
+  - Added `security-framework = "3.7.0"` under `[target.'cfg(target_os = "macos")'.dependencies]`
+    (keeping Linux and `dist-linux` musl builds untouched; all 4 transitive crates are
+    `MIT OR Apache-2.0`).
+  - Added `backend = "keychain"` config support (`service`, default `secrit.<store>`;
+    optional `keychain` file path for non-default or temporary keychains) and
+    `secrit init --backend keychain`. On non-macOS builds, `backend = "keychain"` returns
+    a clear platform error naming macOS.
+  - Added `src/backend/keychain.rs` (`KeychainBackend`, macOS-only) and
+    `Location::Keychain` (`cfg(target_os = "macos")`): attribute-only `list`/`exists`
+    without decrypting, atomic `CreateOnly` via `SecKeychain::add_generic_password`
+    (`errSecDuplicateItem`), in-place `Replace` / `remove` with no-backup confirmation
+    (T55), 60 s per-call deadline and signal handling, non-interactive locked-keychain
+    refusal (exit 3), and `doctor` rows noting unsigned/ad-hoc binaries (T38) and
+    `other programs need your approval to read; secrit itself is trusted` (T29).
+  - Added macOS Keychain conformance and backend-specific tests in
+    `tests/common/fixture_keychain.rs` and `tests/backend_keychain.rs` using isolated temp
+    keychains (V23 recipe), a 60 s per-test nextest timeout in `.config/nextest.toml`,
+    and temp default keychain setup/cleanup in `.github/workflows/ci.yml`'s `macos` job.
 - macOS port and GitHub Actions macOS CI job (v0.2 plan 8.2, S17):
   - Lock directory fallback on macOS: when `XDG_RUNTIME_DIR` is unset, `resolve_runtime_dir`
     falls back to `$TMPDIR` only when it resolves strictly under

@@ -37,10 +37,10 @@ jobs:
       - run: rustup toolchain install
       - run: rustup target add aarch64-apple-darwin
       - run: cargo clippy --all-targets --all-features --locked --target aarch64-apple-darwin -- -D warnings
-  # macOS port gate (v0.2 plan 8.2, S17; Q28/Q34: free macOS runners on a
-  # public repo). Runs fmt, clippy and the full macOS test suite inside
-  # `nix develop`, which provides sops, age, gnupg, pass, gopass and
-  # age-plugin-unencrypted with the SECRIT_TEST_* variables set.
+  # macOS port and Keychain gate (v0.2 plan 8.2, S17, S18; Q28/Q34: free macOS
+  # runners on a public repo). Runs fmt, clippy and the full macOS test suite
+  # (including temp-keychain tests with a 60 s per-test timeout in
+  # .config/nextest.toml) inside `nix develop`.
   macos:
     runs-on: macos-15
     steps:
@@ -48,10 +48,25 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+      - name: Prepare non-interactive macOS temp default keychain (V23)
+        shell: bash
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/secrit-ci.keychain-db"
+          security create-keychain -p "secrit-ci" "$kc"
+          security set-keychain-settings "$kc"
+          security unlock-keychain -p "secrit-ci" "$kc"
+          security list-keychains -d user -s "$kc"
+          security default-keychain -d user -s "$kc"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "secrit-ci" "$kc" || true
       - run: nix develop -c cargo fmt --all --check
       - run: nix develop -c cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: nix develop -c cargo clippy --all-targets --locked -- -D warnings
       - run: nix develop -c cargo nextest run --all-features --locked
+      - name: Clean up temp CI keychain
+        if: always()
+        shell: bash
+        run: security delete-keychain "$RUNNER_TEMP/secrit-ci.keychain-db" 2>/dev/null || true
   # The flake checks: the package, the sandbox test run, the module check.
   nix:
     runs-on: ubuntu-latest

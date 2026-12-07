@@ -25,13 +25,14 @@
         pkgs:
         let
           craneLib = crane.mkLib pkgs;
-          # The cargo sources plus README.md, which a unit test reads to keep
-          # the agent variable list in sync (PLAN 8.3).
+          # The cargo sources plus README.md (agent-variable sync test) and
+          # .config/nextest.toml (per-binary Keychain test timeout).
           src = pkgs.lib.fileset.toSource {
             root = ./.;
             fileset = pkgs.lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
               ./README.md
+              ./.config/nextest.toml
             ];
           };
           sopsBin = "${pkgs.sops}/bin/sops";

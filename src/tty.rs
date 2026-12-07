@@ -55,8 +55,8 @@ fn is_no_tty_error(e: &io::Error) -> bool {
 
 /// Map a terminal I/O error during confirmation to either `NO_TTY_REFUSAL`
 /// (exit 3) when the terminal is absent/detached or `Error::Failed` (exit 1).
-fn confirm_io_err(e: io::Error) -> Error {
-    if is_no_tty_error(&e) {
+fn confirm_io_err(e: &io::Error) -> Error {
+    if is_no_tty_error(e) {
         Error::Refused(crate::agent::NO_TTY_REFUSAL.into())
     } else {
         Error::Failed(format!("could not ask on the terminal: {e}"))
@@ -255,10 +255,10 @@ pub fn confirm_typed(question: &str, expected: &str) -> Result<bool, Error> {
     let Ok(tty) = open() else {
         return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
     };
-    let _mode = ModeGuard::line_echo(&tty).map_err(confirm_io_err)?;
+    let _mode = ModeGuard::line_echo(&tty).map_err(|e| confirm_io_err(&e))?;
     crate::testhook::hook("gate-flush");
-    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(e.into()))?;
-    say(&tty, question).map_err(confirm_io_err)?;
+    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(&e.into()))?;
+    say(&tty, question).map_err(|e| confirm_io_err(&e))?;
     let mut buf = [0u8; TYPED_NAME_MAX + 1];
     match read_record(&tty, &mut buf) {
         // One terminal record that ends in the newline.
@@ -270,7 +270,7 @@ pub fn confirm_typed(question: &str, expected: &str) -> Result<bool, Error> {
             Ok(false)
         }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
-        Err(ReadError::Io(e)) => Err(confirm_io_err(e)),
+        Err(ReadError::Io(e)) => Err(confirm_io_err(&e)),
     }
 }
 
@@ -303,9 +303,9 @@ pub fn confirm_yes(question: &str) -> Result<bool, Error> {
     let Ok(tty) = open() else {
         return Err(Error::Refused(crate::agent::NO_TTY_REFUSAL.into()));
     };
-    let _mode = ModeGuard::line_echo(&tty).map_err(confirm_io_err)?;
-    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(e.into()))?;
-    say(&tty, question).map_err(confirm_io_err)?;
+    let _mode = ModeGuard::line_echo(&tty).map_err(|e| confirm_io_err(&e))?;
+    tcflush(&tty, QueueSelector::IFlush).map_err(|e| confirm_io_err(&e.into()))?;
+    say(&tty, question).map_err(|e| confirm_io_err(&e))?;
     let mut buf = [0u8; 64];
     let mut len = 0;
     match read_line(&tty, &mut buf, &mut len) {
@@ -317,7 +317,7 @@ pub fn confirm_yes(question: &str) -> Result<bool, Error> {
             Ok(false)
         }
         Err(ReadError::Interrupted) => Err(Error::Interrupted),
-        Err(ReadError::Io(e)) => Err(confirm_io_err(e)),
+        Err(ReadError::Io(e)) => Err(confirm_io_err(&e)),
     }
 }
 
@@ -365,13 +365,13 @@ mod tests {
     #[test]
     fn detached_tty_errors_map_to_no_tty_refusal() {
         for errno in [Errno::IO, Errno::NXIO, Errno::NOTTY] {
-            let err = confirm_io_err(std::io::Error::from(errno));
+            let err = confirm_io_err(&std::io::Error::from(errno));
             assert!(
                 matches!(err, Error::Refused(ref msg) if msg == crate::agent::NO_TTY_REFUSAL),
                 "{errno:?}: {err:?}"
             );
         }
-        let other = confirm_io_err(std::io::Error::from(Errno::PERM));
+        let other = confirm_io_err(&std::io::Error::from(Errno::PERM));
         assert!(matches!(other, Error::Failed(_)), "{other:?}");
         #[cfg(target_os = "macos")]
         assert_eq!(CANON_LINE_MAX, 1023);

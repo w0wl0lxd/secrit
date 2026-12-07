@@ -1148,7 +1148,13 @@ fn doctor_warns_about_macos_hardening() {
     assert_eq!(code(&out), 0, "{}{}", stdout(&out), stderr(&out));
     let r = rows(&out);
     assert_eq!(status_of(&r, "hardening"), ["warn"], "{r:?}");
-    let row = r.iter().find(|x| x["check"] == "hardening").unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).expect("doctor --json output");
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["check"] == "hardening")
+        .unwrap();
     let detail = row["detail"].as_str().unwrap();
     assert!(!detail.contains("PR_SET_DUMPABLE"), "{detail}");
     assert!(detail.contains("PT_DENY_ATTACH"), "{detail}");

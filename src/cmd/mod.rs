@@ -1,13 +1,13 @@
 //! Subcommand handlers. Status goes to stderr, data to stdout (PLAN 8.4).
 
 pub mod doctor;
+pub mod generate;
 pub mod get;
 pub mod init;
 pub mod ls;
 pub mod rm;
 pub mod run;
 pub mod store;
-pub mod wire;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -169,7 +169,7 @@ pub fn interrupted() -> Result<(), Error> {
 }
 
 /// Whether `r` is a git query that a signal stopped.
-fn git_interrupted<T>(r: &Result<T, crate::git::GitError>) -> Result<(), Error> {
+pub(crate) fn git_interrupted<T>(r: &Result<T, crate::git::GitError>) -> Result<(), Error> {
     match r {
         Err(crate::git::GitError::Interrupted(_)) => Err(Error::Interrupted),
         _ => Ok(()),
@@ -229,6 +229,24 @@ pub struct StoreArgs {
     pub raw: bool,
     pub binary: bool,
     pub extra: Vec<OsString>,
+}
+
+/// The arguments to `generate`, after clap.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent flag of the command line"
+)]
+#[derive(Debug)]
+pub struct GenerateArgs {
+    pub name: String,
+    pub length: Option<usize>,
+    pub charset: crate::r#gen::Charset,
+    pub strict: bool,
+    pub bytes: Option<usize>,
+    pub replace: bool,
+    /// Skip the no-backup confirmation of `--replace` (T55).
+    pub yes: bool,
+    pub allow_weak: bool,
 }
 
 #[cfg(test)]

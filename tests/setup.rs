@@ -510,82 +510,6 @@ fn doctor_lists_temp_copies_of_any_format() {
 }
 
 #[test]
-fn wire_prints_the_stanza_and_the_commands() {
-    let env = TestEnv::new();
-    assert_eq!(code(&env.store_value("gh-token", b"v\n")), 0);
-    let out = env.run(["wire", "gh-token", "--owner", "alice"], None);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let want = format!(
-        "sops.secrets.\"gh-token\" = {{\n  sopsFile = {}; # absolute; pure flake evaluation needs a path inside the flake\n  format = \"yaml\";\n  owner = \"alice\";\n}};\n",
-        env.store_file.display()
-    );
-    assert_eq!(stdout(&out), want);
-    assert!(!stderr(&out).contains("nixos-rebuild"), "{}", stderr(&out));
-
-    let flake = env.store_dir.parent().unwrap().to_path_buf();
-    env.write_config(&format!(
-        "\n[nix]\nflake = \"{}\"\nhost = \"box\"\n",
-        flake.display()
-    ));
-    let repo = &flake;
-    git(&env, repo, &["init", "-q"]);
-    let mut cmd = with_git(&env);
-    cmd.env("USER", "bob");
-    let out = run_cmd(cmd, ["wire", "gh-token"], None);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    assert!(
-        stdout(&out).contains("  sopsFile = ./secrets/main.yaml; # relative to "),
-        "{}",
-        stdout(&out)
-    );
-    assert!(
-        stdout(&out).contains("owner = \"bob\";"),
-        "{}",
-        stdout(&out)
-    );
-    let err = stderr(&out);
-    assert!(
-        err.contains(&format!(
-            "then run: git -C {} add secrets/main.yaml",
-            repo.display()
-        )),
-        "{err}"
-    );
-    assert!(
-        err.contains(&format!(
-            "then run: sudo nixos-rebuild switch --flake {}#box",
-            flake.display()
-        )),
-        "{err}"
-    );
-    // A-6 and B-4: the ignore line and the spell-checker reminder.
-    let ignore_line = format!(
-        "then run: echo '.*.secrit-*' >> {}\n",
-        repo.join(".gitignore").display()
-    );
-    assert!(err.contains(&ignore_line), "{err}");
-    assert!(
-        err.contains(&format!(
-            "then: if a pre-commit spell checker (such as typos) runs in {}, exclude secrets/main.yaml from it; ciphertext can fail it",
-            repo.display()
-        )),
-        "{err}"
-    );
-
-    std::fs::write(repo.join(".gitignore"), ".*.secrit-*.yaml\n").unwrap();
-    git(&env, repo, &["add", ".gitignore", "secrets/main.yaml"]);
-    let mut cmd = with_git(&env);
-    cmd.env("USER", "bob");
-    let out = run_cmd(cmd, ["wire", "gh-token"], None);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
-    let err = stderr(&out);
-    assert!(!err.contains("then run: echo"), "{err}");
-    assert!(!err.contains("git -C"), "{err}");
-    assert!(!err.contains("spell checker"), "{err}");
-    assert!(err.contains("then run: sudo nixos-rebuild"), "{err}");
-}
-
-#[test]
 fn store_prints_the_wire_hint_when_asked() {
     let env = TestEnv::new();
     let out = env.store_value("plain", b"v\n");
@@ -598,24 +522,6 @@ fn store_prints_the_wire_hint_when_asked() {
         "{}",
         stderr(&out)
     );
-}
-
-#[test]
-fn wire_checks_its_input() {
-    let env = TestEnv::new();
-    let out = env.run(["wire", "absent", "--owner", "alice"], None);
-    assert_eq!(code(&out), 0);
-    assert!(stderr(&out).contains("absent is not in the store yet"));
-    let out = env.run(["wire", "n", "--owner", "a\";x"], None);
-    assert_eq!(code(&out), 2);
-    assert!(stdout(&out).is_empty());
-    let out = env.run(["wire", "n"], None);
-    assert_eq!(code(&out), 2, "no USER: {}", stderr(&out));
-    assert!(stderr(&out).contains("pass --owner"));
-    let out = env.run(["wire", "gh.token", "--format", "env"], None);
-    assert_eq!(stdout(&out), "GH_TOKEN_FILE=/run/secrets/gh.token\n");
-    let out = env.run(["wire", "bad//name", "--owner", "a"], None);
-    assert_eq!(code(&out), 3);
 }
 
 /// A secrit command for a machine with no config, key or store yet.

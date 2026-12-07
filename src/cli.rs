@@ -67,6 +67,37 @@ pub enum Command {
         #[arg(hide = true, num_args = 0.., trailing_var_arg = true)]
         extra: Vec<OsString>,
     },
+    /// Generate a random secret and store it without printing the value
+    Generate {
+        /// The secret name: A-Z, a-z, 0-9, '.', '_' and '-', at most 128 bytes
+        name: String,
+        /// Number of characters to generate [default: 32]
+        #[arg(long, value_name = "N", conflicts_with = "bytes")]
+        length: Option<usize>,
+        /// Character set for text secrets
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = GenerateCharset::Alnum,
+            conflicts_with = "bytes"
+        )]
+        charset: GenerateCharset,
+        /// Redraw until every character class of the charset appears
+        #[arg(long, conflicts_with = "bytes")]
+        strict: bool,
+        /// Generate N raw random bytes (needs a binary-capable store)
+        #[arg(long, value_name = "N")]
+        bytes: Option<usize>,
+        /// Overwrite an existing secret (a sops store keeps a ciphertext backup; a Secret Service store keeps none and asks first)
+        #[arg(long)]
+        replace: bool,
+        /// With --replace on a store that keeps no backup: do not ask for confirmation
+        #[arg(long, requires = "replace")]
+        yes: bool,
+        /// Allow secrets with fewer than 128 bits of entropy
+        #[arg(long)]
+        allow_weak: bool,
+    },
     /// Show a secret on the alternate screen, or write it to a pipe with --stdout
     Get {
         /// The secret name
@@ -125,16 +156,19 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the sops-nix stanza for a secret; changes nothing
+    /// Print consumer wiring for a secret (sops-nix, home-manager, systemd, compose, k8s, dotenv); changes nothing
     Wire {
         /// The secret name
         name: String,
-        /// The owner of /run/secrets/NAME [default: the current user]
+        /// The owner of /run/secrets/NAME for nix/systemd [default: the current user]
         #[arg(long, value_name = "USER")]
         owner: Option<String>,
         /// The output form
         #[arg(long, value_enum, default_value_t = WireFormat::Nix)]
         format: WireFormat,
+        /// With --format systemd-creds: emit the per-user form (systemd 256+)
+        #[arg(long)]
+        user: bool,
     },
     /// Run a command with secrets in sealed memfds (--file) or in its environment (--env); its output is masked
     Run {
@@ -162,12 +196,54 @@ pub enum Command {
     },
 }
 
+#[allow(clippy::doc_markdown, reason = "doc comments are clap help text")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum GenerateCharset {
+    /// A-Z, a-z, 0-9 (62 symbols)
+    Alnum,
+    /// A-Z, a-z, 0-9 and printable ASCII symbols (94 symbols)
+    AlnumSymbols,
+    /// Lowercase hexadecimal 0-9, a-f (16 symbols)
+    Hex,
+    /// URL-safe base64 A-Z, a-z, 0-9, '-', '_' (64 symbols)
+    Base64url,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum WireFormat {
-    /// A sops-nix `sops.secrets` stanza
+    /// A NixOS sops-nix `sops.secrets` stanza
     Nix,
+    /// A home-manager sops-nix `sops.secrets` stanza
+    Hm,
     /// A shell assignment: `NAME_FILE=/run/secrets/NAME`
     Env,
+    /// A NixOS sops-nix stanza plus `LoadCredential=ID:/run/secrets/NAME`
+    Systemd,
+    /// A `systemd-creds encrypt` command plus `LoadCredentialEncrypted=ID`
+    SystemdCreds,
+    /// A Docker Compose `secrets:` block plus `secrit run --env ... -- docker compose up -d`
+    Compose,
+    /// A `secrit run --file` command piping to `kubectl create secret generic`
+    K8s,
+    /// Print-only dotenv wiring: `sops exec-env` for a dotenv store, else `secrit run --env`
+    Dotenv,
+}
+
+impl WireFormat {
+    /// The CLI spelling of this format, for error messages.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WireFormat::Nix => "nix",
+            WireFormat::Hm => "hm",
+            WireFormat::Env => "env",
+            WireFormat::Systemd => "systemd",
+            WireFormat::SystemdCreds => "systemd-creds",
+            WireFormat::Compose => "compose",
+            WireFormat::K8s => "k8s",
+            WireFormat::Dotenv => "dotenv",
+        }
+    }
 }
 
 #[allow(clippy::doc_markdown, reason = "doc comments are clap help text")]
@@ -311,5 +387,91 @@ mod tests {
         let cli = Cli::try_parse_from(["secrit", "ls", "--store", "x", "-q"]).unwrap();
         assert_eq!(cli.store.as_deref(), Some("x"));
         assert!(cli.quiet);
+    }
+
+    #[test]
+    fn generate_flags_and_conflicts() {
+        let cli = Cli::try_parse_from(["secrit", "generate", "tok"]).unwrap();
+        match cli.command {
+            Command::Generate {
+                name,
+                length,
+                charset,
+                strict,
+                bytes,
+                replace,
+                yes,
+                allow_weak,
+            } => {
+                assert_eq!(name, "tok");
+                assert_eq!(length, None);
+                assert_eq!(charset, GenerateCharset::Alnum);
+                assert!(!strict);
+                assert_eq!(bytes, None);
+                assert!(!replace);
+                assert!(!yes);
+                assert!(!allow_weak);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "secrit",
+            "generate",
+            "tok",
+            "--length",
+            "24",
+            "--charset",
+            "alnum-symbols",
+            "--strict",
+            "--replace",
+            "--yes",
+            "--allow-weak",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Generate {
+                length: Some(24),
+                charset: GenerateCharset::AlnumSymbols,
+                strict: true,
+                replace: true,
+                yes: true,
+                allow_weak: true,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["secrit", "generate", "key", "--bytes", "32"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Generate {
+                bytes: Some(32),
+                ..
+            }
+        ));
+
+        // --bytes conflicts with --length, --charset, and --strict.
+        assert!(
+            Cli::try_parse_from(["secrit", "generate", "k", "--bytes", "32", "--length", "16"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "secrit",
+                "generate",
+                "k",
+                "--bytes",
+                "32",
+                "--charset",
+                "hex"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["secrit", "generate", "k", "--bytes", "32", "--strict"]).is_err()
+        );
+        // --yes requires --replace.
+        assert!(Cli::try_parse_from(["secrit", "generate", "k", "--yes"]).is_err());
     }
 }

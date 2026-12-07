@@ -583,9 +583,11 @@ fn an_unconfirmed_replace_keeps_an_item_made_meanwhile() {
     assert_eq!(f.item_count("n"), 1);
 }
 
-/// v0.2 plan 5.7: `wire` needs a sops file, so on a Secret Service store
-/// it prints nothing and exits 3 for every format. `store` prints no
-/// `/run/secrets` hint, and the config refuses `wire_hint`.
+/// v0.2 plan 5.7: formats that need a sops file (`nix`, `hm`, `env`,
+/// `systemd`) exit 3 on a Secret Service store and name the formats that
+/// work; backend-independent formats (`systemd-creds`, `compose`, `k8s`,
+/// `dotenv`) succeed. `store` prints no `/run/secrets` hint, and the config
+/// refuses `wire_hint`.
 #[test]
 fn wire_is_refused_on_a_secret_service_store() {
     let f = fixture();
@@ -604,14 +606,20 @@ fn wire_is_refused_on_a_secret_service_store() {
     let out = f.dirs().store_value("n", b"v");
     ok(&out);
     assert!(!stderr(&out).contains("/run/secrets"), "{}", stderr(&out));
-    for format in ["nix", "env"] {
+    for format in ["nix", "hm", "env", "systemd"] {
         let out = f.dirs().run(["wire", "n", "--format", format], None);
-        assert_eq!(code(&out), 3, "{}", stderr(&out));
-        assert!(out.stdout.is_empty(), "wire printed a stanza");
+        assert_eq!(code(&out), 3, "{format}: {}", stderr(&out));
+        assert!(out.stdout.is_empty(), "{format}: wire printed a stanza");
+        let err = stderr(&out);
         assert!(
-            stderr(&out).contains("uses the secret-service backend, and wire needs a sops store"),
-            "{}",
-            stderr(&out)
+            err.contains("uses the secret-service backend") && err.contains("needs a sops store"),
+            "{format}: {err}"
         );
+        assert!(err.contains("systemd-creds, compose, k8s, dotenv"), "{err}");
+    }
+    for format in ["systemd-creds", "compose", "k8s", "dotenv"] {
+        let out = f.dirs().run(["wire", "n", "--format", format], None);
+        assert_eq!(code(&out), 0, "{format}: {}", stderr(&out));
+        assert!(!out.stdout.is_empty(), "{format}: empty stdout");
     }
 }

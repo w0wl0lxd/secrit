@@ -9,6 +9,7 @@ mod cmd;
 mod config;
 mod display;
 mod error;
+mod r#gen;
 mod git;
 #[cfg(target_os = "linux")]
 mod handoff;
@@ -24,6 +25,7 @@ mod testhook;
 mod tools;
 mod trust;
 mod tty;
+mod wire;
 
 use std::process::ExitCode;
 
@@ -31,7 +33,7 @@ use clap::CommandFactory;
 
 use crate::cli::{Cli, Command};
 use crate::cmd::run::Ended;
-use crate::cmd::{Ctx, StoreArgs, parse_name};
+use crate::cmd::{Ctx, GenerateArgs, StoreArgs, parse_name};
 use crate::error::Error;
 use crate::name::Name;
 
@@ -80,6 +82,15 @@ fn backend_kind(b: cli::InitBackend) -> config::BackendKind {
     }
 }
 
+fn gen_charset(c: cli::GenerateCharset) -> r#gen::Charset {
+    match c {
+        cli::GenerateCharset::Alnum => r#gen::Charset::Alnum,
+        cli::GenerateCharset::AlnumSymbols => r#gen::Charset::AlnumSymbols,
+        cli::GenerateCharset::Hex => r#gen::Charset::Hex,
+        cli::GenerateCharset::Base64url => r#gen::Charset::Base64url,
+    }
+}
+
 /// `secrit store`: the argv check and the name rules come before the
 /// config (PLAN 4.1, step 1).
 fn store_command(
@@ -89,6 +100,17 @@ fn store_command(
     cmd::store::check_argv(args)?;
     let name = parse_name(&args.name)?;
     cmd::store::run(&ctx_for(&name)?, &name, args)
+}
+
+/// `secrit generate`: the name and generation parameters are checked before
+/// the config loads, so invalid names and weak specs fail fast.
+fn generate_command(
+    args: &GenerateArgs,
+    ctx_for: impl FnOnce(&Name) -> Result<Ctx, Error>,
+) -> Result<(), Error> {
+    let name = parse_name(&args.name)?;
+    let spec = cmd::generate::check_spec(args)?;
+    cmd::generate::run(&ctx_for(&name)?, &name, args, spec)
 }
 
 /// `secrit run`: the command line and the agent rules come before the
@@ -191,6 +213,28 @@ fn dispatch_simple(
             },
             ctx_for,
         ),
+        Command::Generate {
+            name,
+            length,
+            charset,
+            strict,
+            bytes,
+            replace,
+            yes,
+            allow_weak,
+        } => generate_command(
+            &GenerateArgs {
+                name,
+                length,
+                charset: gen_charset(charset),
+                strict,
+                bytes,
+                replace,
+                yes,
+                allow_weak,
+            },
+            ctx_for,
+        ),
         Command::Get { name, stdout } => {
             run_named(&name, ctx_for, |c, n| cmd::get::run(c, n, stdout))
         }
@@ -227,8 +271,17 @@ fn dispatch_simple(
             name,
             owner,
             format,
+            user,
         } => run_named(&name, ctx_for, |c, n| {
-            cmd::wire::run(c, n, owner.as_deref(), format)
+            wire::run(
+                c,
+                n,
+                wire::WireArgs {
+                    owner: owner.as_deref(),
+                    format,
+                    user,
+                },
+            )
         }),
         Command::Completions { shell } => {
             completions(shell);

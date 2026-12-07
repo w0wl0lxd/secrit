@@ -274,7 +274,7 @@ fn build_plan(
     Ok(SealPlan {
         sops,
         plugin_dir,
-        staged_plugin_dir: staged_plugin_dir,
+        staged_plugin_dir,
         recipients: pin.recipients.clone(),
         out_label,
     })

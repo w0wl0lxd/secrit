@@ -13,10 +13,13 @@
       crane,
     }:
     let
-      # x86_64-linux only: CI builds no other system (CI-1). Add aarch64-linux
-      # back together with an arm runner job.
-      systems = [ "x86_64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-darwin"
+      ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forLinuxSystems =
+        f: nixpkgs.lib.genAttrs [ "x86_64-linux" ] (system: f nixpkgs.legacyPackages.${system});
 
       parts =
         pkgs:
@@ -85,6 +88,8 @@
             SECRIT_TEST_GPG = gpgBin;
             SECRIT_TEST_PASS = "${pkgs.pass}/bin/pass";
             SECRIT_TEST_GOPASS = "${pkgs.gopass}/bin/gopass";
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             # The Secret Service fixture (v0.2 plan S10): a private session
             # bus and gnome-keyring per test, read back with secret-tool.
             SECRIT_TEST_DBUS_DAEMON = "${pkgs.dbus}/bin/dbus-daemon";
@@ -93,24 +98,25 @@
             SECRIT_TEST_GNOME_KEYRING = "${pkgs.gnome-keyring}/bin/gnome-keyring-daemon";
             SECRIT_TEST_SECRET_TOOL = "${pkgs.libsecret}/bin/secret-tool";
           };
-          # script, setsid and kill (util-linux), ssh-keygen, stty, cmp and
-          # git; the test age plugin; gpg and gpgconf for the pass backend, pass
-          # and gopass for its interop tests (v0.2 plan S11), and dbus-daemon,
-          # gnome-keyring-daemon and secret-tool for the Secret Service fixture
-          # (S10).
+          # ssh-keygen, stty, cmp, git, the test age plugin, gpg/gpgconf, pass
+          # and gopass on every platform; util-linux (script, setsid, kill) and
+          # dbus-daemon/gnome-keyring-daemon/secret-tool on Linux only (v0.2
+          # plan 8.2, S17).
           testTools = [
-            pkgs.util-linux
             pkgs.openssh
             pkgs.coreutils
             pkgs.diffutils
             pkgs.git
             agePluginUnencrypted
-            pkgs.dbus
-            pkgs.gnome-keyring
-            pkgs.libsecret
             pkgs.gnupg
             pkgs.pass
             pkgs.gopass
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            pkgs.util-linux
+            pkgs.dbus
+            pkgs.gnome-keyring
+            pkgs.libsecret
           ];
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
           secrit = craneLib.buildPackage (
@@ -134,7 +140,7 @@
                   asl20
                 ];
                 mainProgram = "secrit";
-                platforms = pkgs.lib.platforms.linux;
+                platforms = pkgs.lib.platforms.unix;
               };
             }
           );
@@ -188,7 +194,7 @@
 
       homeManagerModules.default = hmModule;
 
-      checks = forAllSystems (
+      checks = forLinuxSystems (
         pkgs:
         let
           p = parts pkgs;
@@ -314,7 +320,7 @@
           default = p.craneLib.devShell (
             p.testEnv
             // {
-              checks = self.checks.${pkgs.stdenv.hostPlatform.system};
+              checks = self.checks.${pkgs.stdenv.hostPlatform.system} or { };
               packages = [
                 pkgs.sops
                 pkgs.age

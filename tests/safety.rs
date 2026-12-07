@@ -6,9 +6,11 @@ mod common;
 
 use std::ffi::OsStr;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{TestEnv, bin, code, sh_quote, stderr};
@@ -144,10 +146,14 @@ fn a_signal_ends_a_running_sops() {
     let out = child.wait_with_output().unwrap();
     assert_eq!(code(&out), 130, "{}", stderr(&out));
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert!(
-        !Path::new(&format!("/proc/{sops_pid}")).exists(),
-        "sops outlived secrit"
-    );
+    let sops_alive = Command::new(bin("kill"))
+        .args(["-0", &sops_pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(!sops_alive, "sops outlived secrit");
     assert_eq!(env.temp_files(), Vec::<std::path::PathBuf>::new());
 }
 
@@ -542,17 +548,15 @@ fn config_source_is_shown_and_tools_are_checked() {
 
     // B-2: init and doctor name the file too, and -q hides it.
     let line = format!(
-        "secrit: using config {} from SECRIT_CONFIG\n",
+        "secrit: using config {} from SECRIT_CONFIG",
         env.config_file.display()
     );
     for args in [&["init", "--dry-run"][..], &["doctor"][..]] {
         let out = env.run(args, None);
         assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
-        assert!(
-            stderr(&out).starts_with(&line),
-            "{args:?}: {}",
-            stderr(&out)
-        );
+        let err = stderr(&out);
+        let first_non_warning = err.lines().find(|l| !l.starts_with("secrit: warning:"));
+        assert_eq!(first_non_warning, Some(line.as_str()), "{args:?}: {err}");
         let quiet = env.run(args.iter().chain(&["-q"]), None);
         assert_eq!(code(&quiet), 0, "{args:?}: {}", stderr(&quiet));
         assert!(!stderr(&quiet).contains("using config"), "{args:?}");
@@ -696,6 +700,7 @@ fn old_backups_are_pruned() {
 
 /// T6: the real binary hardens itself before it reads input: umask 077, no
 /// core dumps, not dumpable. TERM during the stdin wait exits 130.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_binary_hardens_itself() {
     let env = TestEnv::new();

@@ -781,6 +781,7 @@ fn doctor_runs_no_plugin_from_an_unsafe_directory() {
 
 /// The environment that the parent of a `/bin/sh` script gave it, which the
 /// script copied from `/proc/$$/environ` into `dump`.
+#[cfg(target_os = "linux")]
 fn environ_of(dump: &Path) -> Vec<(String, String)> {
     let bytes = std::fs::read(dump).unwrap_or_else(|e| panic!("{}: {e}", dump.display()));
     bytes
@@ -795,6 +796,7 @@ fn environ_of(dump: &Path) -> Vec<(String, String)> {
 }
 
 /// Variables that secrit gets in these tests and that no key source may see.
+#[cfg(target_os = "linux")]
 const NOT_FOR_A_KEY_SOURCE: [&str; 7] = [
     "SECRIT_TEST_CANARY",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -804,6 +806,7 @@ const NOT_FOR_A_KEY_SOURCE: [&str; 7] = [
     "XDG_CONFIG_HOME",
     "XDG_RUNTIME_DIR",
 ];
+#[cfg(target_os = "linux")]
 const CANARIES: [&str; 4] = [
     "SECRIT_TEST_CANARY",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -811,6 +814,7 @@ const CANARIES: [&str; 4] = [
     "SSH_AUTH_SOCK",
 ];
 
+#[cfg(target_os = "linux")]
 fn assert_cleared(environ: &[(String, String)], path: Option<&Path>) {
     let value = |name: &str| {
         environ
@@ -828,6 +832,7 @@ fn assert_cleared(environ: &[(String, String)], path: Option<&Path>) {
 
 /// Plan 6.2: a key command gets the cleared environment of sops. Nothing of
 /// secrit's own environment reaches it, and it has no `PATH`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_key_command_runs_in_the_cleared_environment() {
     let env = TestEnv::new();
@@ -871,6 +876,7 @@ fn a_key_command_runs_in_the_cleared_environment() {
 
 /// Plan 6.2: an age plugin gets the cleared environment of sops, and its
 /// `PATH` is the plugin directory only.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plugin_runs_in_the_cleared_environment() {
     let p = PluginEnv::new();

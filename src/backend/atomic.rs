@@ -436,7 +436,9 @@ impl FileStore {
             match create_exclusive(&dir, &name) {
                 Ok(fd) => {
                     let mut f = File::from(fd);
-                    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+                    let written = f
+                        .write_all(bytes)
+                        .and_then(|()| sync(&f).map_err(io::Error::from));
                     let backup = Backup { dir, name, path };
                     if let Err(e) = written {
                         backup.discard();
@@ -523,15 +525,29 @@ impl FileStore {
     }
 }
 
+/// fsync `fd`. On macOS, use `F_FULLFSYNC` so writes reach non-volatile
+/// storage, falling back to `fsync` only when the filesystem does not
+/// support `F_FULLFSYNC` (`ENOTSUP` / `EOPNOTSUPP` / `EINVAL` / `ENOTTY`,
+/// e.g. ramdisks, tmpfs, or network filesystems).
+#[cfg(target_os = "macos")]
+pub fn sync(fd: impl AsFd) -> Result<(), Errno> {
+    let fd = fd.as_fd();
+    match rustix::fs::fcntl_fullfsync(fd) {
+        Ok(()) => Ok(()),
+        Err(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::INVAL | Errno::NOTTY) => fsync(fd),
+        Err(e) => Err(e),
+    }
+}
+
 /// fsync `fd`.
+#[cfg(not(target_os = "macos"))]
 pub fn sync(fd: impl AsFd) -> Result<(), Errno> {
     fsync(fd)
 }
 
-/// Open `path` (a file or a directory) and fsync it. std's `sync_all` is
-/// `F_FULLFSYNC` on Apple already.
+/// Open `path` (a file or a directory) and fsync it through [`sync`].
 pub fn sync_path(path: &Path) -> io::Result<()> {
-    File::open(path).and_then(|f| f.sync_all())
+    File::open(path).and_then(|f| sync(&f).map_err(io::Error::from))
 }
 
 /// Rename `old` in `old_dir` to `new` in `new_dir`, and fail with
@@ -555,7 +571,10 @@ pub fn create_new_noreplace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<
         .mode(mode)
         .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
         .open(path)?;
-    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+    if let Err(e) = f
+        .write_all(bytes)
+        .and_then(|()| sync(&f).map_err(io::Error::from))
+    {
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
@@ -886,5 +905,14 @@ mod tests {
             ".m.yaml.secrit-00aa.yaml"
         );
         assert_eq!(temp_ignore(), ".*.secrit-*");
+    }
+
+    #[test]
+    fn sync_succeeds_on_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"hello").unwrap();
+        sync(&f).unwrap();
     }
 }

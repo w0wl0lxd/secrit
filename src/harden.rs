@@ -1,5 +1,5 @@
-//! Process hardening (PLAN section 8.5). Linux only; every platform call of
-//! secrit's own process lives here.
+//! Process hardening (PLAN section 8.5, v0.2 plan 8.2). Every platform call
+//! of secrit's own process lives here.
 
 use rustix::fs::Mode;
 #[cfg(target_os = "linux")]
@@ -15,7 +15,7 @@ static UMASK_BEFORE: OnceLock<Mode> = OnceLock::new();
 pub struct HardenReport {
     /// `RLIMIT_CORE` is 0.
     pub no_core_dumps: bool,
-    /// `PR_SET_DUMPABLE` is 0.
+    /// `PR_SET_DUMPABLE` is 0 (Linux only; always `false` on macOS).
     pub not_dumpable: bool,
 }
 
@@ -28,6 +28,11 @@ impl HardenReport {
             w.push("could not set RLIMIT_CORE to 0; a crash could write a core dump");
         }
         if !self.not_dumpable {
+            #[cfg(target_os = "macos")]
+            w.push(
+                "process memory is not ptrace-protected on macOS (PT_DENY_ATTACH requires unsafe code); same-user processes with debugger privileges can inspect secrit's memory",
+            );
+            #[cfg(not(target_os = "macos"))]
             w.push("could not clear PR_SET_DUMPABLE; same-user processes can read secrit's memory");
         }
         w
@@ -35,8 +40,13 @@ impl HardenReport {
 }
 
 /// Harden the process before any input is read:
-/// no core dumps, not dumpable (no same-user ptrace or `/proc/<pid>/mem`),
-/// umask 077.
+/// no core dumps, not dumpable on Linux (no same-user ptrace or
+/// `/proc/<pid>/mem`), umask 077.
+///
+/// On macOS, `PT_DENY_ATTACH` is only reachable via an `unsafe` `ptrace`
+/// FFI call (not exposed by `rustix`), and this crate forbids `unsafe`
+/// (Q14, v0.2 plan 8.2); `not_dumpable` therefore stays `false` and
+/// [`HardenReport::warnings`] surfaces the macOS warning (T39).
 ///
 /// PLAN 8.5 step 5 (`mlock` and `MADV_DONTDUMP` on value buffers) is not
 /// done: rustix exposes both only as `unsafe fn`, and the crate forbids
@@ -104,6 +114,14 @@ mod tests {
             assert!(report.not_dumpable);
             assert_eq!(dumpable_behavior().unwrap(), DumpableBehavior::NotDumpable);
             assert!(report.warnings().is_empty());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!report.not_dumpable);
+            let warnings = report.warnings();
+            assert_eq!(warnings.len(), 1);
+            assert!(!warnings[0].contains("PR_SET_DUMPABLE"));
+            assert!(warnings[0].contains("PT_DENY_ATTACH"));
         }
         let failed = HardenReport {
             no_core_dumps: false,

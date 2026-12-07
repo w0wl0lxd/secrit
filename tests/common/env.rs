@@ -210,28 +210,25 @@ impl Dirs {
         }
     }
 
-    /// Run `inner` through `/bin/sh` under util-linux `script`, which gives
-    /// it a controlling terminal, with `input` typed into that terminal.
-    /// Panics when `script` is missing, so a pty test never passes unrun.
+    /// Run `inner` through `/bin/sh` under `script` (util-linux on Linux,
+    /// BSD `script` on macOS), which gives it a controlling terminal, with
+    /// `input` typed into that terminal. Panics when `script` is missing, so
+    /// a pty test never passes unrun.
     pub fn under_script(&self, inner: &str) -> Output {
         self.under_script_with(inner, b"")
     }
 
     pub fn under_script_with(&self, inner: &str, input: &[u8]) -> Output {
-        run_cmd(
-            self.script_cmd(),
-            ["-q", "-e", "-c", inner, "/dev/null"],
-            Some(input),
-        )
+        run_script_input(self.script_cmd_for(&self.cmd(), inner), input)
     }
 
     /// [`Self::under_script`], with `envs` added to the environment. `script`
     /// joins a command's arguments into one shell string, so a path or a
     /// name reaches `inner` safely only as a variable.
     pub fn under_script_env(&self, inner: &str, envs: &[(&str, &OsStr)]) -> Output {
-        let mut s = self.script_cmd();
+        let mut s = self.script_cmd_for(&self.cmd(), inner);
         s.envs(envs.iter().copied());
-        run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], None)
+        run_cmd(s, std::iter::empty::<&str>(), None)
     }
 
     /// [`Self::under_script_env`], with `input` typed into the terminal.
@@ -241,9 +238,9 @@ impl Dirs {
         envs: &[(&str, &OsStr)],
         input: &[u8],
     ) -> Output {
-        let mut s = self.script_cmd();
+        let mut s = self.script_cmd_for(&self.cmd(), inner);
         s.envs(envs.iter().copied());
-        run_cmd(s, ["-q", "-e", "-c", inner, "/dev/null"], Some(input))
+        run_script_input(s, input)
     }
 
     /// [`Self::under_script`], with `script`'s stdin held open until it
@@ -292,23 +289,22 @@ impl Dirs {
         }
     }
 
-    /// util-linux `script` with the secrit environment and `/bin/sh` as its
-    /// shell, in the temp root.
-    fn script_cmd(&self) -> Command {
-        self.script_base(&self.cmd())
-    }
-
     /// `script` running `inner` through `/bin/sh`, with the environment of
-    /// `base`.
+    /// `base`. Uses util-linux `script -q -e -c <cmd> /dev/null` on Linux and
+    /// BSD `script -q /dev/null /bin/sh -c <cmd>` on macOS (macOS 13+ BSD
+    /// `script` propagates the child's exit code directly).
     pub fn script_cmd_for(&self, base: &Command, inner: &str) -> Command {
         let mut s = self.script_base(base);
+        #[cfg(target_os = "macos")]
+        s.args(["-q", "/dev/null", "/bin/sh", "-c", inner]);
+        #[cfg(not(target_os = "macos"))]
         s.args(["-q", "-e", "-c", inner, "/dev/null"]);
         s
     }
 
     fn script_base(&self, base: &Command) -> Command {
         let script = which::which("script")
-            .expect("util-linux 'script' is needed for the pty tests; run in 'nix develop'");
+            .expect("'script' is needed for the pty tests; run in 'nix develop' on Linux or ensure /usr/bin/script is on PATH on macOS");
         let mut s = Command::new(script);
         s.env_clear();
         for (k, v) in base.get_envs() {
@@ -389,12 +385,24 @@ impl Dirs {
         if found {
             // script may have ended already.
             let _ = input.write_all(answer);
+            let _ = input.flush();
         }
         if !found {
             // A command that never asked would keep the session open.
             let _ = child.kill();
         }
-        drop(input);
+        // On macOS BSD script(1), closing stdin immediately after writing an
+        // answer causes script to inject `^D` (EOF) into the PTY master, which
+        // can race ahead of `answer` and make `read(2)` return 0 bytes. Keep
+        // stdin open until the child exits whenever a non-empty answer was
+        // sent; close immediately when testing EOF (`answer.is_empty()`) or
+        // after killing a stalled child.
+        let held_input = if found && !answer.is_empty() {
+            Some(input)
+        } else {
+            drop(input);
+            None
+        };
         // The exit wait is bounded too: a stall after the prompt must fail
         // the test, not block the suite.
         let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -408,6 +416,7 @@ impl Dirs {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
+        drop(held_input);
         reader.join().unwrap();
         let stdout = std::mem::take(&mut *seen.lock().unwrap());
         assert!(
@@ -732,11 +741,36 @@ impl TestEnv {
     }
 }
 
-/// `cmd` in a new session with no controlling terminal (util-linux
-/// `setsid -w`), so a no-tty case is tested even from a terminal.
+/// `cmd` in a new session with no controlling terminal, so a no-tty case is
+/// tested even when the test runner itself runs inside a terminal.
+///
+/// On Linux this uses util-linux `setsid -w`. On macOS (which lacks a
+/// `setsid` command), it falls back to `setsid` if installed on `PATH`, or
+/// `python3` with `subprocess.run(..., start_new_session=True)` so no-tty
+/// tests run on macOS too without needing `unsafe` `pre_exec`.
 pub fn no_tty(cmd: &Command) -> Command {
-    let mut c = Command::new(bin("setsid"));
-    c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+    #[cfg(target_os = "macos")]
+    let mut c = if let Ok(setsid) = which::which("setsid") {
+        let mut c = Command::new(setsid);
+        c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+        c
+    } else {
+        let py = which::which("python3").unwrap_or_else(|_| PathBuf::from("/usr/bin/python3"));
+        let mut c = Command::new(py);
+        c.args([
+            "-c",
+            "import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], start_new_session=True).returncode)",
+        ])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+        c
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut c = {
+        let mut c = Command::new(bin("setsid"));
+        c.arg("-w").arg(cmd.get_program()).args(cmd.get_args());
+        c
+    };
     c.env_clear();
     for (k, v) in cmd.get_envs() {
         if let Some(v) = v {
@@ -803,6 +837,52 @@ pub fn write_sops_config(path: &Path, recipients: &[String]) {
         recipients.join(",")
     );
     std::fs::write(path, text).unwrap();
+}
+
+/// Run a `script` command with `input` written to its stdin. On macOS BSD
+/// `script(1)`, closing stdin immediately after writing injects `^D` (EOF)
+/// into the PTY master ahead of the typed bytes; when `input` is non-empty,
+/// hold stdin open until the child exits so the child reads `input` cleanly.
+fn run_script_input(mut s: Command, input: &[u8]) -> Output {
+    if !cfg!(target_os = "macos") || input.is_empty() {
+        return run_cmd(s, std::iter::empty::<&str>(), Some(input));
+    }
+    s.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = s.spawn().expect("spawn script");
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(input);
+    let _ = stdin.flush();
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut out_pipe, &mut b).unwrap();
+        b
+    });
+    let err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut err_pipe, &mut b).unwrap();
+        b
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break child.wait().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(stdin);
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
 }
 
 pub fn stderr(out: &Output) -> String {

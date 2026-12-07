@@ -231,7 +231,7 @@ sops gets only the key sources that the store names, each one as a path:
 
 | Store key | sops variable | Rules |
 |---|---|---|
-| `age_key_file` | `SOPS_AGE_KEY_FILE` | The default: `$XDG_CONFIG_HOME/sops/age/keys.txt`, when the store names no other key source. |
+| `age_key_file` | `SOPS_AGE_KEY_FILE` | The default: `$XDG_CONFIG_HOME/sops/age/keys.txt`, else `~/Library/Application Support/sops/age/keys.txt` on macOS or `~/.config/sops/age/keys.txt` on Linux, when the store names no other key source. |
 | `age_ssh_key_file` | `SOPS_AGE_SSH_PRIVATE_KEY_FILE` | An OpenSSH ed25519 or RSA key with no passphrase, mode 0600, not a symlink. |
 | `age_key_cmd` | `SOPS_AGE_KEY_CMD` | An absolute path to an executable that prints age identities. No arguments, and no space, tab, quote, backslash or `#` in the path, because sops splits the string. The file and its directory must be yours, root's or the Nix store's, and not writable by group or others (exit 3). |
 | `age_plugin_dir` | `PATH` | A directory that holds only `age-plugin-*` programs, under the same ownership rule. sops gets this directory as its only `PATH`. |
@@ -534,9 +534,9 @@ was built with the `test-hooks` feature, which only the test suite uses.
 
 `--store NAME` picks another store from the config. `-q` prints errors only.
 
-At the terminal prompt, a tab is kept. The terminal limits one line to 4095 bytes; pipe a
-longer value. `--multiline` at the prompt reads lines until a line that holds only `.`, and
-asks once, not twice.
+At the terminal prompt, a tab is kept. The terminal limits one line to 4095 bytes on Linux
+and 1023 bytes on macOS (`MAX_CANON = 1024`); pipe a longer value. `--multiline` at the
+prompt reads lines until a line that holds only `.`, and asks once, not twice.
 
 `run` (Linux) reads every value first, then starts CMD. `--file VAR=NAME` puts the value
 in a sealed memfd named `secrit` and sets `VAR=/dev/fd/N`; the command can open that path
@@ -617,22 +617,29 @@ with the exit code of CMD once CMD has started.
   terminal: it shows `\xNN` in reverse video instead. `ls` escapes names the same way.
 - **The write protocol.** secrit takes a lock in `$XDG_RUNTIME_DIR/secrit/` (on Linux,
   when `XDG_RUNTIME_DIR` is unset, it falls back to `/run/user/<uid>/secrit/` if
-  `/run/user/<uid>` exists, is owned by your uid and has mode `0700`; it never falls back
-  to `/tmp`; note that a lock path taken from an environment variable means two processes
-  with different `XDG_RUNTIME_DIR` values take different locks and can race), copies the
+  `/run/user/<uid>` exists, is owned by your uid and has mode `0700`; on macOS, when
+  `XDG_RUNTIME_DIR` is unset, it falls back to `$TMPDIR/secrit/` only when `$TMPDIR`
+  canonicalizes under `/private/var/folders/`, is owned by your uid and has mode `0700`;
+  it never falls back to `/tmp`; note that a lock path taken from an environment variable
+  means two processes with different `XDG_RUNTIME_DIR` or `TMPDIR` values take different
+  locks and can race), copies the
   ciphertext to a temp file in the same directory, runs `sops set` on the copy, checks
   the copy (recipients and sops settings unchanged, every other entry unchanged (same
   parsed value), every entry encrypted, the new entry an encrypted string, the value
   decrypts back equal), and
-  renames the copy over the file. A crash leaves the original intact. A symlinked or
+  renames the copy over the file (using `F_FULLFSYNC` on macOS). A crash leaves the
+  original intact. A symlinked or
   hard-linked store file, a store file writable by group or others, and a store directory
   writable by group or others (unless sticky) are refused.
 - **sops runs are bounded.** sops runs in its own process group with a cleared
   environment. secrit stops it when it waits for a terminal, after 120 seconds, or on
   SIGINT, SIGTERM, SIGHUP or SIGQUIT, and never leaves it running.
-- **Process hardening.** No core dumps, secrit itself is not dumpable
-  (`PR_SET_DUMPABLE=0`), umask 077, a panic hook that prints no payload, and
-  `panic = "abort"` in release builds. This covers secrit only, not the sops child.
+- **Process hardening.** No core dumps (`RLIMIT_CORE=0`), umask 077, a panic hook that
+  prints no payload, and `panic = "abort"` in release builds. On Linux, secrit also clears
+  `PR_SET_DUMPABLE` so same-user processes cannot attach or read `/proc/<pid>/mem`. On
+  macOS, `PT_DENY_ATTACH` requires `unsafe` code, which secrit forbids, so process memory
+  is not ptrace-protected and `secrit` (and `secrit doctor`) warns about it (T39). This
+  covers secrit only, not the sops child.
 
 Known limit: a raw `sops set` or `sops edit` on the same file does not take secrit's lock.
 secrit detects a change that lands before its rename and retries (at most 3 times), but
@@ -666,13 +673,14 @@ a temp HOME and new age keys. They find the tools through `SECRIT_TEST_SOPS`,
 `SECRIT_TEST_AGE_KEYGEN` and `SECRIT_TEST_SSH_KEYGEN` (the devShell sets them), else
 `PATH`. The pass tests run the real `gpg`, `pass` and `gopass` (`SECRIT_TEST_GPG`,
 `SECRIT_TEST_PASS`, `SECRIT_TEST_GOPASS`) with a new `GNUPGHOME` and keys in the temp
-directory. Run the integration tests inside `nix develop`, or set those variables to Nix
-store paths yourself. The flake defines a devShell only for x86_64-linux, so on macOS
-set the variables. Outside the devShell, `tests/common/env.rs` panics when a test tool
-resolves to a mise shim. The terminal tests need util-linux `script` and `setsid`; they
-fail, not skip, when those are missing. The Secret Service tests start a private `dbus-daemon` and
+directory. Run the integration tests inside `nix develop` (available on both
+`x86_64-linux` and `aarch64-darwin`), or set those variables yourself. Outside the
+devShell, `tests/common/env.rs` panics when a test tool resolves to a mise shim. The
+terminal tests use util-linux `script` and `setsid` on Linux, and BSD `/usr/bin/script`
+(with `python3` `start_new_session=True` for detached no-tty tests) on macOS; they fail,
+not skip, when those are missing. The Secret Service tests start a private `dbus-daemon` and
 `gnome-keyring-daemon` per test, with a temp keyring, and read values back with
-`secret-tool`. They find the tools through `SECRIT_TEST_DBUS_DAEMON`,
+`secret-tool` (Linux only). They find the tools through `SECRIT_TEST_DBUS_DAEMON`,
 `SECRIT_TEST_DBUS_SEND`, `SECRIT_TEST_DBUS_CONFIG`, `SECRIT_TEST_GNOME_KEYRING` and
 `SECRIT_TEST_SECRET_TOOL`, else `PATH`. They never touch your own session bus or keyring,
 and they run in `nix flake check` too. The `test-hooks` feature adds fault injection

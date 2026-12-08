@@ -60,7 +60,7 @@ fn secret_values_never_appear_in_trace_logs_for_store_get_generate_and_seal() {
     store_cmd.env("SECRIT_LOG", "trace");
     let store_out = run_cmd(store_cmd, ["store", "tok"], Some(sentinel.as_bytes()));
     assert_eq!(code(&store_out), 0, "{}", stderr(&store_out));
-    assert_absent(&store_out, sentinel.as_bytes());
+    assert_absent(&store_out, sentinel);
     let store_err = stderr(&store_out);
     assert!(
         store_err.contains("writing secret to backend"),
@@ -79,38 +79,39 @@ fn secret_values_never_appear_in_trace_logs_for_store_get_generate_and_seal() {
         ("SECRIT_LOG", OsStr::new("trace")),
     ];
     let inner = "umask 077; exec \"$GET_BIN\" get tok --stdout > \"$GET_OUT\" 2> \"$GET_ERR\"";
-    let get_out = env.under_script_env(inner, &envs);
+    let read_out = env.under_script_env(inner, &envs);
     assert_eq!(
-        code(&get_out),
+        code(&read_out),
         0,
         "{}",
-        String::from_utf8_lossy(&get_out.stdout)
+        String::from_utf8_lossy(&read_out.stdout)
     );
     let got_bytes = std::fs::read(&dest).unwrap();
     assert_eq!(got_bytes, sentinel.as_bytes());
-    let get_err = std::fs::read_to_string(&err_log).unwrap();
+    let read_err = std::fs::read_to_string(&err_log).unwrap();
     assert!(
-        !get_err.contains(sentinel),
-        "secret sentinel leaked into get trace stderr: {get_err}"
+        !read_err.contains(sentinel),
+        "secret sentinel leaked into get trace stderr: {read_err}"
     );
     assert!(
-        get_err.contains("reading secret from backend"),
-        "expected get diagnostics on stderr, got: {get_err}"
+        read_err.contains("reading secret from backend"),
+        "expected get diagnostics on stderr, got: {read_err}"
     );
 
     // 3. `generate` with SECRIT_LOG=trace
     let mut gen_cmd = env.cmd();
     gen_cmd.env("SECRIT_LOG", "trace");
-    let gen_out = run_cmd(gen_cmd, ["generate", "gen_tok"], None);
-    assert_eq!(code(&gen_out), 0, "{}", stderr(&gen_out));
-    assert!(gen_out.stdout.is_empty());
-    let gen_value = env.decrypt("gen_tok");
-    assert!(!gen_value.is_empty());
-    assert_absent(&gen_out, gen_value.as_bytes());
-    let gen_err = stderr(&gen_out);
+    let created_out = run_cmd(gen_cmd, ["generate", "gen_tok"], None);
+    assert_eq!(code(&created_out), 0, "{}", stderr(&created_out));
+    assert!(created_out.stdout.is_empty());
+    let decrypted = env.decrypt();
+    let generated_value = decrypted["gen_tok"].as_str().unwrap();
+    assert!(!generated_value.is_empty());
+    assert_absent(&created_out, generated_value);
+    let created_err = stderr(&created_out);
     assert!(
-        gen_err.contains("writing generated secret to backend"),
-        "expected generate diagnostics on stderr, got: {gen_err}"
+        created_err.contains("writing generated secret to backend"),
+        "expected generate diagnostics on stderr, got: {created_err}"
     );
 
     // 4. `seal` with SECRIT_LOG=trace
@@ -134,7 +135,7 @@ fn secret_values_never_appear_in_trace_logs_for_store_get_generate_and_seal() {
         Some(seal_sentinel.as_bytes()),
     );
     assert_eq!(code(&seal_out), 0, "{}", stderr(&seal_out));
-    assert_absent(&seal_out, seal_sentinel.as_bytes());
+    assert_absent(&seal_out, seal_sentinel);
     let seal_err = stderr(&seal_out);
     assert!(
         seal_err.contains("sealing per-name yaml entry"),

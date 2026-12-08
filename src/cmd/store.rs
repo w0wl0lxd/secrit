@@ -18,6 +18,10 @@ pub fn check_argv(args: &StoreArgs) -> Result<(), Error> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single sequential store protocol: check, gate, read, write, report"
+)]
 pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
     let put_mode = if args.replace {
         PutMode::Replace

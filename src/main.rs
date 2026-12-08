@@ -15,6 +15,7 @@ mod git;
 mod handoff;
 mod harden;
 mod lock;
+mod logging;
 mod manifest;
 mod mask;
 mod name;
@@ -43,26 +44,56 @@ fn main() -> ExitCode {
     // Before any input is read (PLAN 8.5).
     let hardened = harden::harden();
     harden::install_panic_hook();
+    logging::init();
 
     let cli = match cli::parse(std::env::args_os()) {
         Ok(cli) => cli,
-        Err(outcome) => return ExitCode::from(outcome.exit_code()),
+        Err(outcome) => {
+            let code = outcome.exit_code();
+            tracing::debug!(exit_code = code, "cli parse exited early");
+            return ExitCode::from(code);
+        }
     };
+    let command_name = cli.command.name();
+    tracing::debug!(
+        command = command_name,
+        store = cli.store.as_deref().unwrap_or("<default>"),
+        quiet = cli.quiet,
+        no_core_dumps = hardened.no_core_dumps,
+        not_dumpable = hardened.not_dumpable,
+        "dispatching command"
+    );
     if !cli.quiet {
         for warning in hardened.warnings() {
+            tracing::warn!(warning, "process hardening warning");
             eprintln!("secrit: warning: {warning}");
         }
     }
     match dispatch(cli, hardened) {
-        Ok(Ended::Code(code)) => ExitCode::from(code),
+        Ok(Ended::Code(code)) => {
+            tracing::debug!(command = command_name, exit_code = code, "command finished");
+            ExitCode::from(code)
+        }
         Ok(Ended::Signal(sig)) => {
+            tracing::debug!(
+                command = command_name,
+                signal = sig,
+                "command ended by signal"
+            );
             // `run`: CMD ended by a signal, so secrit ends by it too (T45).
             signals::die_by(sig);
             ExitCode::from(u8::try_from(128 + sig).unwrap_or(1))
         }
         Err(e) => {
+            let exit = e.exit();
+            tracing::debug!(
+                command = command_name,
+                exit_code = exit.code(),
+                error = ?e,
+                "command failed"
+            );
             eprintln!("secrit: {e}");
-            ExitCode::from(e.exit().code())
+            ExitCode::from(exit.code())
         }
     }
 }
@@ -145,8 +176,7 @@ fn dispatch(cli: Cli, hardened: harden::HardenReport) -> Result<Ended, Error> {
     // Inside a critical section INT, TERM, HUP and QUIT only set a flag that
     // the wait polls; elsewhere they keep their default action (PLAN 8.1,
     // step 8).
-    signals::defer()
-        .map_err(|e| Error::Failed(format!("could not install signal handlers: {e}")))?;
+    signals::defer().map_err(|source| Error::SignalSetup { source })?;
     let ctx = || Ctx::load(config.as_deref(), store.as_deref(), quiet);
     // The name rules of the grammar run before the config; the store's own
     // rules for NAME run after it loads (v0.2 plan 5.4).

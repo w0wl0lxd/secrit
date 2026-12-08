@@ -170,6 +170,14 @@ impl SecretServiceBackend {
         T: Send + 'static,
         F: FnOnce(&Collection<'_>, &Step) -> Result<T, BackendError> + Send + 'static,
     {
+        let step_name = step;
+        let started = Instant::now();
+        tracing::debug!(
+            daemon = DAEMON,
+            step = step_name,
+            location = %self.location,
+            "starting secret-service operation"
+        );
         let bus = self
             .bus
             .clone()
@@ -196,7 +204,16 @@ impl SecretServiceBackend {
                 let _ = tx.send(result);
             })
             .map_err(|e| step.failed(format!("could not start the D-Bus thread: {e}")))?;
-        wait(&rx, &step, DEADLINE)
+        let res = wait(&rx, &step, DEADLINE);
+        tracing::debug!(
+            daemon = DAEMON,
+            step = step_name,
+            location = %self.location,
+            ok = res.is_ok(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "secret-service operation finished"
+        );
+        res
     }
 
     /// Take the secrit lock of this store (v0.2 plan 5.3). It serialises

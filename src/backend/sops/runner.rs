@@ -557,40 +557,71 @@ impl Runner {
         target: Target,
     ) -> Result<ChildOutput, BackendError> {
         let timeout = self.keys.timeout();
-        child::run(cmd, stdin, stdout_cap, timeout).map_err(|e| match e {
-            ChildError::Io(source) => BackendError::Io {
-                step: "run",
-                path: self.sops.clone(),
-                source,
-            },
-            ChildError::Interrupted => BackendError::Interrupted,
-            ChildError::Stopped => BackendError::ToolPrompt {
-                tool: TOOL,
-                step,
-                target,
-                hint: self.keys.prompt_hint(),
-            },
-            ChildError::Timeout => match self.keys.waits() {
-                Some(waits) => BackendError::KeySourceTimeout {
-                    tool: TOOL,
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            tool = TOOL,
+            step,
+            target = %target,
+            timeout_ms = timeout.as_millis(),
+            "starting external tool"
+        );
+        match child::run(cmd, stdin, stdout_cap, timeout) {
+            Ok(out) => {
+                tracing::debug!(
+                    tool = TOOL,
                     step,
-                    target: Box::new(target),
-                    after: timeout,
-                    waits,
-                },
-                None => BackendError::ToolTimeout {
-                    tool: TOOL,
+                    target = %target,
+                    exit_code = out.status.code(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "external tool finished"
+                );
+                Ok(out)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    tool = TOOL,
                     step,
-                    target,
-                    after: timeout,
-                },
-            },
-            ChildError::Overflow => BackendError::ToolOutputTooLarge {
-                tool: TOOL,
-                step,
-                target,
-            },
-        })
+                    target = %target,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %e,
+                    "external tool error"
+                );
+                Err(match e {
+                    ChildError::Io(source) => BackendError::Io {
+                        step: "run",
+                        path: self.sops.clone(),
+                        source,
+                    },
+                    ChildError::Interrupted => BackendError::Interrupted,
+                    ChildError::Stopped => BackendError::ToolPrompt {
+                        tool: TOOL,
+                        step,
+                        target,
+                        hint: self.keys.prompt_hint(),
+                    },
+                    ChildError::Timeout => match self.keys.waits() {
+                        Some(waits) => BackendError::KeySourceTimeout {
+                            tool: TOOL,
+                            step,
+                            target: Box::new(target),
+                            after: timeout,
+                            waits,
+                        },
+                        None => BackendError::ToolTimeout {
+                            tool: TOOL,
+                            step,
+                            target,
+                            after: timeout,
+                        },
+                    },
+                    ChildError::Overflow => BackendError::ToolOutputTooLarge {
+                        tool: TOOL,
+                        step,
+                        target,
+                    },
+                })
+            }
+        }
     }
 }
 

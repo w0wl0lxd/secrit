@@ -226,12 +226,24 @@ pub fn resolve(
         // The configured binary receives the plaintext value on stdin, so it
         // must be as trusted as the config file itself (SEC-10).
         let target = check_tool_path(program, p, true)?;
+        tracing::debug!(
+            program = program.name,
+            source = ToolSource::Configured.label(),
+            path = %target.display(),
+            "resolved external tool"
+        );
         return Ok(ResolvedTool {
             path: target,
             source: ToolSource::Configured,
         });
     }
     if let Some(b) = program.baked.map(Path::new).filter(|p| p.is_file()) {
+        tracing::debug!(
+            program = program.name,
+            source = ToolSource::Baked.label(),
+            path = %b.display(),
+            "resolved external tool"
+        );
         return Ok(ResolvedTool {
             path: b.to_path_buf(),
             source: ToolSource::Baked,
@@ -254,6 +266,12 @@ pub fn resolve(
     // A PATH tool gets the same trust rule as a configured one, and shims
     // are refused (T52, v0.2 plan 8.1).
     let target = check_tool_path(program, &found, false)?;
+    tracing::debug!(
+        program = program.name,
+        source = ToolSource::Path.label(),
+        path = %target.display(),
+        "resolved external tool"
+    );
     Ok(ResolvedTool {
         path: target,
         source: ToolSource::Path,

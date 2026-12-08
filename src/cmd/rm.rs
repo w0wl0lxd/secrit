@@ -44,6 +44,12 @@ pub fn run(ctx: &Ctx, name: &Name, yes: bool) -> Result<(), Error> {
             return Err(Error::Failed("not removed".into()));
         }
     }
+    tracing::info!(
+        store = %ctx.store.name,
+        backend = ctx.backend.kind().name(),
+        name = %name,
+        "removing secret from backend"
+    );
     let report = ctx.backend.remove(name)?;
     // After the delete: a refused delete leaves the item in place.
     if !backups {

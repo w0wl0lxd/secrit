@@ -102,6 +102,13 @@ pub fn run(ctx: &Ctx, name: &Name, stdout_flag: bool) -> Result<(), Error> {
         GetAction::Reveal => {}
         GetAction::Stdout => check_stdout_target()?,
     }
+    tracing::info!(
+        store = %ctx.store.name,
+        backend = ctx.backend.kind().name(),
+        name = %name,
+        stdout = (action == GetAction::Stdout),
+        "reading secret from backend"
+    );
     let mut values = ctx.backend.get_many(std::slice::from_ref(name))?;
     let (_, value) = values
         .pop()

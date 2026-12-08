@@ -180,6 +180,12 @@ pub fn run(
         binary: false,
     };
     let value = read_stdin(mode)?;
+    tracing::info!(
+        name = %name,
+        recipient_count = plan.recipients.len(),
+        to_file = args.out.is_some(),
+        "sealing per-name yaml entry"
+    );
     let ciphertext = seal_yaml_entry(
         plan.sops,
         plan.plugin_dir,

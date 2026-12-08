@@ -44,10 +44,21 @@ impl Ctx {
     ) -> Result<Self, Error> {
         let env = |k: &str| std::env::var_os(k);
         let (path, source) = config_path(config_flag, &env)?;
+        tracing::debug!(
+            config_path = %path.display(),
+            config_source = ?source,
+            "resolved config path"
+        );
         note_config_source(&path, source, quiet);
         let config = Config::load(&path, &home(&env)?)?;
         let store = config.store(store_flag)?.clone();
         let backend = backend::open(&store, &config, &env, quiet)?;
+        tracing::info!(
+            store = %store.name,
+            backend = backend.kind().name(),
+            location = %backend.location(),
+            "opened store backend"
+        );
         Ok(Self {
             quiet,
             store,

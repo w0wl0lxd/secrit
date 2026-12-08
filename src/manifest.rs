@@ -367,6 +367,13 @@ pub fn verify_manifest(
         .stderr(Stdio::piped())
         .process_group(0);
 
+    let started = std::time::Instant::now();
+    tracing::debug!(
+        tool = "ssh-keygen",
+        step = "verify manifest",
+        store,
+        "starting external tool"
+    );
     let out =
         child::run(cmd, Some(&manifest_bytes), 4096, VERIFY_TIMEOUT).map_err(|e| match e {
             ChildError::Interrupted => BackendError::Interrupted,
@@ -380,6 +387,14 @@ pub fn verify_manifest(
                 reason: format!("manifest signature verification failed: {other}"),
             },
         })?;
+    tracing::debug!(
+        tool = "ssh-keygen",
+        step = "verify manifest",
+        store,
+        exit_code = out.status.code(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "external tool finished"
+    );
 
     if !out.status.success() {
         return Err(BackendError::PinMismatch {
@@ -431,6 +446,13 @@ pub fn sign_manifest_bytes(
         location: Location::File(sign_key.to_path_buf()),
         name: None,
     };
+    let started = std::time::Instant::now();
+    tracing::debug!(
+        tool = "ssh-keygen",
+        step = "sign manifest",
+        store,
+        "starting external tool"
+    );
     let out = child::run(cmd, Some(manifest_bytes), MAX_SIG_BYTES, timeout).map_err(|e| match e {
         ChildError::Interrupted => BackendError::Interrupted,
         ChildError::Io(source) => BackendError::Io {
@@ -459,6 +481,14 @@ pub fn sign_manifest_bytes(
             target: target.clone(),
         },
     })?;
+    tracing::debug!(
+        tool = "ssh-keygen",
+        step = "sign manifest",
+        store,
+        exit_code = out.status.code(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "external tool finished"
+    );
     if !out.status.success() {
         return Err(BackendError::Tool {
             tool: "ssh-keygen",

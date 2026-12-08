@@ -158,21 +158,19 @@ impl Drop for ModeGuard<'_> {
 }
 
 /// Why a terminal or stdin read stopped early.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReadError {
     /// A deferred signal arrived.
+    #[error("interrupted by a signal")]
     Interrupted,
     /// The input does not fit in the buffer.
+    #[error("input exceeded buffer limit")]
     BufferFull,
     /// One line reached [`CANON_LINE_MAX`], so the terminal may have cut it.
+    #[error("terminal line exceeded canonical buffer limit")]
     LineTooLong,
-    Io(io::Error),
-}
-
-impl From<io::Error> for ReadError {
-    fn from(e: io::Error) -> Self {
-        ReadError::Io(e)
-    }
+    #[error("terminal I/O error: {0}")]
+    Io(#[from] io::Error),
 }
 
 /// How a line ended.

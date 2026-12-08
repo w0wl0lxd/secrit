@@ -18,6 +18,10 @@ pub fn check_argv(args: &StoreArgs) -> Result<(), Error> {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single sequential store protocol: check, gate, read, write, report"
+)]
 pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
     let put_mode = if args.replace {
         PutMode::Replace
@@ -92,6 +96,14 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
         binary: args.binary,
     };
     let value = read_value(name, mode)?;
+    tracing::info!(
+        store = %ctx.store.name,
+        backend = ctx.backend.kind().name(),
+        name = %name,
+        replace = args.replace,
+        binary = args.binary,
+        "writing secret to backend"
+    );
     let written = ctx.backend.put(name, &value, write_mode);
     drop(value);
     let report = match written {

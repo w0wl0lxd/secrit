@@ -132,6 +132,14 @@ impl KeychainBackend {
         T: Send + 'static,
         F: FnOnce(&SecKeychain, &Step) -> Result<T, BackendError> + Send + 'static,
     {
+        let step_name = step;
+        let started = Instant::now();
+        tracing::debug!(
+            daemon = DAEMON,
+            step = step_name,
+            location = %self.location,
+            "starting keychain operation"
+        );
         let step = Step::new(step, self.location.clone());
         let path = self.keychain.clone();
         let (tx, rx) = mpsc::channel();
@@ -146,7 +154,16 @@ impl KeychainBackend {
                 let _ = tx.send(result);
             })
             .map_err(|e| step.failed(format!("could not start the Keychain thread: {e}")))?;
-        wait(&rx, &step, DEADLINE)
+        let res = wait(&rx, &step, DEADLINE);
+        tracing::debug!(
+            daemon = DAEMON,
+            step = step_name,
+            location = %self.location,
+            ok = res.is_ok(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "keychain operation finished"
+        );
+        res
     }
 
     /// Take the secrit lock of this store (v0.2 plan 5.3). Serialises secrit

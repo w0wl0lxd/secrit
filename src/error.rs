@@ -42,6 +42,11 @@ pub enum Error {
     Refused(String),
     #[error("{0}")]
     Failed(String),
+    #[error("could not install signal handlers: {source}")]
+    SignalSetup {
+        #[source]
+        source: std::io::Error,
+    },
     #[error("interrupted by a signal; nothing was changed")]
     Interrupted,
     /// `init` makes several files, so an earlier step may have made one.
@@ -74,7 +79,11 @@ impl Error {
             Error::Interrupted | Error::InitInterrupted | Error::Input(InputError::Interrupted) => {
                 Exit::Interrupted
             }
-            Error::Failed(_) | Error::Config(_) | Error::Input(_) | Error::Tool(_) => Exit::Failed,
+            Error::Failed(_)
+            | Error::SignalSetup { .. }
+            | Error::Config(_)
+            | Error::Input(_)
+            | Error::Tool(_) => Exit::Failed,
             Error::Backend(e) => e.exit(),
         }
     }
@@ -128,5 +137,26 @@ mod tests {
                 .to_string()
                 .contains("nothing was changed")
         );
+    }
+
+    #[test]
+    fn error_source_chains_are_preserved() {
+        use std::error::Error as _;
+
+        let sig = Error::SignalSetup {
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(sig.exit(), Exit::Failed);
+        assert!(
+            sig.to_string()
+                .contains("could not install signal handlers")
+        );
+        assert!(sig.source().is_some());
+
+        let cfg = Error::Config(ConfigError::Io {
+            path: PathBuf::from("/tmp/cfg.toml"),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        });
+        assert!(cfg.source().is_some());
     }
 }

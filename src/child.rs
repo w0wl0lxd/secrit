@@ -50,7 +50,7 @@ pub struct ChildOutput {
 #[derive(Debug, thiserror::Error)]
 pub enum ChildError {
     #[error("could not run: {0}")]
-    Io(io::Error),
+    Io(#[source] io::Error),
     /// A deferred signal arrived.
     #[error("interrupted by a signal")]
     Interrupted,

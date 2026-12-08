@@ -358,19 +358,35 @@ fn acquire_inner(
             reason: "lock file is owned by another user",
         });
     }
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     loop {
         match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
+                tracing::debug!(
+                    lock_path = %path.display(),
+                    wait_ms = started.elapsed().as_millis(),
+                    "acquired store lock"
+                );
                 return Ok(StoreLock {
                     _file: File::from(fd),
                 });
             }
             Err(Errno::WOULDBLOCK | Errno::INTR) => {
                 if crate::signals::pending() {
+                    tracing::debug!(
+                        lock_path = %path.display(),
+                        wait_ms = started.elapsed().as_millis(),
+                        "store lock wait interrupted"
+                    );
                     return Err(LockError::Interrupted);
                 }
                 if Instant::now() >= deadline {
+                    tracing::warn!(
+                        lock_path = %path.display(),
+                        timeout_secs = timeout.as_secs(),
+                        "timed out waiting for store lock"
+                    );
                     return Err(LockError::Timeout {
                         path: path.to_path_buf(),
                         secs: timeout.as_secs(),

@@ -242,6 +242,27 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Static subcommand label for structured diagnostics (never contains user arguments).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Command::Store { .. } => "store",
+            Command::Generate { .. } => "generate",
+            Command::Get { .. } => "get",
+            Command::Ls { .. } => "ls",
+            Command::Rm { .. } => "rm",
+            Command::Init { .. } => "init",
+            Command::Sign => "sign",
+            Command::Seal { .. } => "seal",
+            Command::Doctor { .. } => "doctor",
+            Command::Wire { .. } => "wire",
+            Command::Run { .. } => "run",
+            Command::Completions { .. } => "completions",
+        }
+    }
+}
+
 #[allow(clippy::doc_markdown, reason = "doc comments are clap help text")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GenerateCharset {

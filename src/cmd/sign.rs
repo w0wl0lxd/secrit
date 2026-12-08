@@ -91,12 +91,16 @@ pub fn run(config_flag: Option<&Path>, store_flag: Option<&str>, quiet: bool) ->
         st.st_ino,
         &OsString::from(MANIFEST_FILE),
     );
-    signals::defer()
-        .map_err(|e| Error::Failed(format!("could not install signal handlers: {e}")))?;
+    signals::defer().map_err(|source| Error::SignalSetup { source })?;
     let _critical = signals::Critical::enter();
     let _lock = lock::acquire_in(&runtime_dir, &lock_path, config.lock_timeout)
         .map_err(crate::backend::BackendError::from)?;
 
+    tracing::info!(
+        store = %store.name,
+        entries = initial_hashes.len(),
+        "signing gated store manifest"
+    );
     let signed = backend.sign_current_manifest(&dir_fd, &pin, Some(&initial_hashes), None)?;
     if !quiet {
         eprintln!(

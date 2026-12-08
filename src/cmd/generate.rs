@@ -94,6 +94,14 @@ pub fn run(ctx: &Ctx, name: &Name, args: &GenerateArgs, spec: Spec) -> Result<()
     }
 
     let value = gen_secret(spec, args.allow_weak).map_err(gen_error)?;
+    tracing::info!(
+        store = %ctx.store.name,
+        backend = ctx.backend.kind().name(),
+        name = %name,
+        replace = args.replace,
+        binary = spec.is_binary(),
+        "writing generated secret to backend"
+    );
     let written = ctx.backend.put(name, &value, write_mode);
     drop(value);
 

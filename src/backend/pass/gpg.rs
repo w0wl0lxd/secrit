@@ -91,31 +91,62 @@ impl Gpg {
         target: &Target,
     ) -> Result<ChildOutput, BackendError> {
         let timeout = child::timeout();
-        child::run(cmd, stdin, stdout_cap, timeout).map_err(|e| match e {
-            ChildError::Io(source) => BackendError::Io {
-                step: "run",
-                path: self.path.clone(),
-                source,
-            },
-            ChildError::Interrupted => BackendError::Interrupted,
-            ChildError::Stopped => BackendError::ToolPrompt {
-                tool: TOOL,
-                step,
-                target: target.clone(),
-                hint: PROMPT_HINT.into(),
-            },
-            ChildError::Timeout => BackendError::ToolTimeout {
-                tool: TOOL,
-                step,
-                target: target.clone(),
-                after: timeout,
-            },
-            ChildError::Overflow => BackendError::ToolOutputTooLarge {
-                tool: TOOL,
-                step,
-                target: target.clone(),
-            },
-        })
+        let started = std::time::Instant::now();
+        tracing::debug!(
+            tool = TOOL,
+            step,
+            target = %target,
+            timeout_ms = timeout.as_millis(),
+            "starting external tool"
+        );
+        match child::run(cmd, stdin, stdout_cap, timeout) {
+            Ok(out) => {
+                tracing::debug!(
+                    tool = TOOL,
+                    step,
+                    target = %target,
+                    exit_code = out.status.code(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "external tool finished"
+                );
+                Ok(out)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    tool = TOOL,
+                    step,
+                    target = %target,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %e,
+                    "external tool error"
+                );
+                Err(match e {
+                    ChildError::Io(source) => BackendError::Io {
+                        step: "run",
+                        path: self.path.clone(),
+                        source,
+                    },
+                    ChildError::Interrupted => BackendError::Interrupted,
+                    ChildError::Stopped => BackendError::ToolPrompt {
+                        tool: TOOL,
+                        step,
+                        target: target.clone(),
+                        hint: PROMPT_HINT.into(),
+                    },
+                    ChildError::Timeout => BackendError::ToolTimeout {
+                        tool: TOOL,
+                        step,
+                        target: target.clone(),
+                        after: timeout,
+                    },
+                    ChildError::Overflow => BackendError::ToolOutputTooLarge {
+                        tool: TOOL,
+                        step,
+                        target: target.clone(),
+                    },
+                })
+            }
+        }
     }
 
     /// The version that `gpg --version` reports.

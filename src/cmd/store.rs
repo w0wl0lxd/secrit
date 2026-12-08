@@ -92,6 +92,14 @@ pub fn run(ctx: &Ctx, name: &Name, args: &StoreArgs) -> Result<(), Error> {
         binary: args.binary,
     };
     let value = read_value(name, mode)?;
+    tracing::info!(
+        store = %ctx.store.name,
+        backend = ctx.backend.kind().name(),
+        name = %name,
+        replace = args.replace,
+        binary = args.binary,
+        "writing secret to backend"
+    );
     let written = ctx.backend.put(name, &value, write_mode);
     drop(value);
     let report = match written {
